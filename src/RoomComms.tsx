@@ -133,8 +133,8 @@ export default function RoomComms({ code, token, ownId, players, playing, paused
       if (!mountedRef.current || operation !== operationRef.current) return;
       const mute = listening ? !deafened : false;
       voice.setDeafened(mute); setListening(true); setDeafened(mute);
-    } catch (error) {
-      if (mountedRef.current && operation === operationRef.current) setVoiceError(error instanceof Error ? error.message : "无法开启语音收听，请重试。");
+    } catch {
+      // The voice module reports a localized message through onError.
     } finally { if (mountedRef.current && operation === operationRef.current) setVoiceBusy(false); }
   };
 
@@ -159,8 +159,8 @@ export default function RoomComms({ code, token, ownId, players, playing, paused
       }
       await voice.setMicrophone(enable);
       if (enable && (!readyRef.current || operation !== operationRef.current)) await voice.setMicrophone(false);
-    } catch (error) {
-      if (mountedRef.current && operation === operationRef.current && !(error instanceof Error && error.name === "AbortError")) setVoiceError(error instanceof Error ? error.message : "无法使用麦克风，请检查浏览器权限。");
+    } catch {
+      // Preserve the localized onError message; cancellation stays silent.
     } finally {
       if (mountedRef.current && operation === operationRef.current) { setVoiceBusy(false); setMicPending(false); }
     }
