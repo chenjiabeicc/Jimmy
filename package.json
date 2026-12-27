@@ -16,7 +16,9 @@
     "test:api": "node tests/test-api.mjs",
     "test:server": "node tests/test-server.mjs",
     "test:comms": "node tests/test-comms.mjs",
-    "test:voice": "node --experimental-transform-types tests/test-voice.mjs"
+    "test:voice": "node --experimental-transform-types tests/test-voice.mjs",
+    "test:movement": "node --experimental-transform-types tests/test-movement.mjs",
+    "test:audio": "node --experimental-transform-types tests/test-audio.mjs"
   },
   "dependencies": {
     "react": "19.2.6",
@@ -31,8 +33,8 @@
     "@types/three": "0.180.0",
     "@types/ws": "8.18.2",
     "@vitejs/plugin-react": "6.0.2",
-    "esbuild": "0.28.0",
+    "esbuild": "0.28.2",
     "typescript": "5.9.3",
-    "vite": "8.0.13"
+    "vite": "8.4.6"
   }
 }

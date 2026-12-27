@@ -32,7 +32,22 @@ const started = await call('start', auth[0]);
 assert.equal(started.room.phase, 'playing');
 assert.equal(started.room.players.length, 4);
 assert.equal(started.room.world.generators.length, 3);
-assert.equal(started.room.world.enemies.length, 2);
+assert.equal(started.room.world.enemies.length, 1);
+assert.equal(started.room.world.enemies[0].active, false);
+assert.equal(started.room.world.enemies[0].mode, 'dormant');
+assert.equal(started.room.world.fuses.length, 3);
+assert.equal(started.room.world.keycard, null);
+assert.equal(started.room.director.stage, 'quiet');
+assert.equal(started.room.mission.step, 'fuses');
+assert.ok(started.room.deadline - started.room.serverNow >= 599000 && started.room.deadline - started.room.serverNow <= 600000);
+assert.ok(started.room.players.every(p => p.carrying === null && p.scareId === 0));
+for (const generator of started.room.world.generators) {
+  assert.deepEqual([...generator.sequence].sort(), [0, 1, 2]);
+  assert.equal(generator.fuseInserted, false);
+  assert.equal(generator.progress, 0);
+}
+await call('repair', { ...auth[0], choice: 0 }, false);
+await call('repair', { ...auth[0], choice: 3 }, false);
 assert.ok(started.room.deadline > started.room.serverNow);
 const snapshot = JSON.stringify(started.room);
 for (const member of members) assert.ok(!snapshot.includes(member.token), 'A private token leaked in public room state');

@@ -1,36 +1,45 @@
 export type Phase = "lobby" | "playing" | "won" | "lost";
 export type Point = { x: number; z: number };
-export type GameInput = Point & { yaw: number; sprint: boolean; seq: number };
-export type Generator = Point & { id: string; active: boolean };
-export type PublicEnemy = Point & { id: string; yaw: number; mode: "patrol" | "hunt" };
+export type GameInput = Point & { yaw: number; sprint: boolean; seq: number; path?: Point[] };
+export type SwitchChoice = 0 | 1 | 2;
+export type Generator = Point & { id: string; active: boolean; fuseInserted: boolean; sequence: SwitchChoice[]; progress: number };
+export type Fuse = Point & { id: string; takenBy: string | null; used: boolean };
+export type Keycard = Point & { collected: boolean; available: boolean };
+export type Director = { stage: "quiet" | "warning" | "blackout" | "hunt" | "recovery"; eventId: number; eventKind: "power" | "whispers" | "stalker"; stageUntil: number; intensity: number };
+export type Mission = { step: "fuses" | "keycard" | "escape"; hint: string };
+export type PublicEnemy = Point & { id: string; yaw: number; mode: "dormant" | "patrol" | "hunt"; active: boolean };
 export type PublicPlayer = Point & {
   id: string; name: string; color: number; ready: boolean; yaw: number;
   hp: number; stamina: number; downed: boolean; escaped: boolean;
   connected: boolean; seq: number; lastHitUntil: number;
+  carrying: string | null; scareUntil: number; scareId: number;
 };
 export type PublicWorld = {
   grid: string[]; width: number; height: number; spawn: Point; exit: Point;
   generators: Generator[]; enemies: PublicEnemy[]; requiredGenerators: number;
+  fuses: Fuse[]; keycard: Keycard | null;
 };
 export type PublicRoom = {
   code: string; phase: Phase; hostId: string; ownId: string; serverNow: number;
   deadline: number; players: PublicPlayer[]; world: PublicWorld;
   event: { text: string; until: number };
+  director: Director; mission: Mission;
   stats: { activated: number; total: number; escaped: number; totalPlayers: number; remainingSeconds: number };
 };
 export type Player = Omit<PublicPlayer, "connected"> & {
-  token: string; lastSeen: number; lastInput: number; noiseUntil: number;
+  token: string; lastSeen: number; lastInput: number; noiseUntil: number; moveCredit: number;
 };
-type Enemy = PublicEnemy & { patrol: number; target: Point; lastPathAt: number };
+type Enemy = PublicEnemy & { patrol: number; target: Point; lastPathAt: number; targetId: string | null; memoryUntil: number; attackAt: number; attackTargetId: string | null };
 export type Room = {
   code: string; phase: Phase; hostId: string; players: Player[];
   createdAt: number; expiresAt: number; deadline: number; lastTick: number;
   world: Omit<PublicWorld, "enemies"> & { enemies: Enemy[] };
   event: { text: string; until: number }; startedAt: number;
+  director: Director; mission: Mission; firstFuseAt: number | null;
 };
 export type GameRequest = {
   action?: string; code?: string; token?: string; name?: string;
-  ready?: boolean; input?: GameInput;
+  ready?: boolean; input?: GameInput; choice?: SwitchChoice;
 };
 export class GameError extends Error {
   constructor(message: string, public status = 400) { super(message); }
@@ -38,12 +47,15 @@ export class GameError extends Error {
 export const WALK_SPEED = 2.1;
 export const SPRINT_SPEED = 3.4;
 export const PLAYER_RADIUS = 0.18;
-export const ROUND_MS = 7 * 60 * 1000;
+export const ROUND_MS = 10 * 60 * 1000;
 const SIZE = 21;
 const clamp = (v: number, low: number, high: number) => Math.max(low, Math.min(high, v));
 const distance = (a: Point, b: Point) => Math.hypot(a.x - b.x, a.z - b.z);
 const cellKey = (p: Point) => `${Math.floor(p.x)},${Math.floor(p.z)}`;
 const DIRECTIONS = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+const randomMs = (min: number, max: number) => Math.floor(min + Math.random() * (max - min + 1));
+const initialDirector = (): Director => ({ stage: "quiet", eventId: 0, eventKind: "power", stageUntil: 0, intensity: 0 });
+const initialMission = (): Mission => ({ step: "fuses", hint: "寻找 3 枚保险丝，装入发电机，再按面板线索依次接通三个开关。" });
 
 export function normalizeName(name: unknown): string {
   if (typeof name !== "string") throw new GameError("先给自己起一个昵称。");
@@ -166,25 +178,33 @@ function makeWorld(): Room["world"] {
         };
         return score(b)-score(a);
       });
-      generators.push({...candidates[0].p,id:`generator-${generators.length+1}`,active:false});
+      generators.push({...candidates[0].p,id:`generator-${generators.length+1}`,active:false,fuseInserted:false,sequence:shuffled<SwitchChoice>([0,1,2]),progress:0});
     }
   }
   const enemyPoints=distant.filter(({p})=>distance(p,spawn)>12).map(({p})=>p);
-  const enemies:Enemy[]=[0,1].map((i)=>{
+  const enemies:Enemy[]=[0].map((i)=>{
     const p=enemyPoints[Math.min(enemyPoints.length-1,i*Math.floor(enemyPoints.length/2))]??exit;
-    return {...p,id:`entity-${i+1}`,yaw:0,mode:"patrol",patrol:i*17,target:{...p},lastPathAt:0};
+    return {...p,id:`entity-${i+1}`,yaw:0,mode:"dormant",active:false,patrol:i*17,target:{...p},lastPathAt:0,targetId:null,memoryUntil:0,attackAt:0,attackTargetId:null};
   });
-  return {grid,width:SIZE,height:SIZE,spawn,exit,generators,enemies,requiredGenerators:3};
+  const fuses:Fuse[]=[];
+  for(let i=0;i<3;i++) {
+    const candidates=shuffled(floors).filter(p=>distance(p,spawn)>=3.5&&distance(p,exit)>=3&&generators.every(g=>distance(p,g)>=3)&&fuses.every(f=>distance(p,f)>=4));
+    const nearby=i===0?candidates.filter(p=>distance(p,spawn)<=9):candidates;
+    const p=nearby[0]??candidates[0]??floors.find(p=>!fuses.some(f=>cellKey(f)===cellKey(p))&&generators.every(g=>distance(p,g)>=2))!;
+    fuses.push({...p,id:`fuse-${i+1}`,takenBy:null,used:false});
+  }
+  return {grid,width:SIZE,height:SIZE,spawn,exit,generators,enemies,fuses,keycard:null,requiredGenerators:3};
 }
 function makePlayer(name: string, color: number, spawn: Point, now: number, yaw: number): Player {
   return {id:crypto.randomUUID(),token:crypto.randomUUID(),name,color,ready:false,
     ...spawn,yaw,hp:3,stamina:100,downed:false,escaped:false,seq:0,
-    lastHitUntil:now+8000,lastSeen:now,lastInput:now,noiseUntil:0};
+    lastHitUntil:now+8000,lastSeen:now,lastInput:now,noiseUntil:0,moveCredit:0,carrying:null,scareUntil:0,scareId:0};
 }
 export function createRoom(code:string,name:string,now=Date.now()):{room:Room;token:string} {
   const world=makeWorld(),player=makePlayer(normalizeName(name),0,world.spawn,now,initialViewYaw(world.grid,world.spawn));
   const room:Room={code,phase:"lobby",hostId:player.id,players:[player],createdAt:now,
     expiresAt:now+6*60*60*1000,deadline:0,lastTick:now,startedAt:0,world,
+    director:initialDirector(),mission:initialMission(),firstFuseAt:null,
     event:{text:"灯还亮着。等室友到齐，就一起进去。",until:now+10000}};
   return {room,token:player.token};
 }
@@ -206,6 +226,7 @@ export function authenticate(room:Room,token:unknown):Player {
   return player;
 }
 export function touchPlayer(room:Room,token:unknown,now=Date.now()):Player {
+  upgradeRoom(room,now);
   const player=authenticate(room,token);player.lastSeen=now;
   if(room.phase==="lobby")room.players=room.players.filter(other=>other.id===player.id||now-other.lastSeen<45000);
   const host=room.players.find(other=>other.id===room.hostId);
@@ -216,15 +237,27 @@ export function touchPlayer(room:Room,token:unknown,now=Date.now()):Player {
   return player;
 }
 function announce(room:Room,text:string,now:number) {room.event={text,until:now+6500};}
+function resetObjectives(room:Room,now:number) {
+  room.world=makeWorld();room.deadline=0;room.startedAt=0;room.lastTick=now;
+  room.director=initialDirector();room.mission=initialMission();room.firstFuseAt=null;
+  for(const p of room.players){p.ready=false;p.hp=3;p.downed=false;p.escaped=false;p.stamina=100;p.seq=0;p.carrying=null;p.scareId=0;p.scareUntil=0;p.noiseUntil=0;p.moveCredit=0;p.x=room.world.spawn.x;p.z=room.world.spawn.z;p.yaw=initialViewYaw(room.world.grid,p);}
+}
+function upgradeRoom(room:Room,now:number) {
+  if(room.director&&room.world.fuses&&room.world.enemies.length===1&&'active' in room.world.enemies[0])return;
+  room.phase="lobby";resetObjectives(room,now);
+  announce(room,"任务已更新：保险丝、电路维修与门禁卡。请重新准备后开始。",now);
+}
 function start(room:Room,now:number) {
   room.phase="playing";room.startedAt=now;room.lastTick=now;room.deadline=now+ROUND_MS;
+  room.director={...initialDirector(),stageUntil:now+randomMs(35000,55000)};room.mission=initialMission();room.firstFuseAt=null;
   const offsets=[[-.45,-.45],[.45,-.45],[-.45,.45],[.45,.45]];
   room.players.forEach((p,i)=>{
     p.x=room.world.spawn.x+offsets[i][0];p.z=room.world.spawn.z+offsets[i][1];
     p.yaw=initialViewYaw(room.world.grid,p);p.hp=3;p.stamina=100;p.downed=false;p.escaped=false;
-    p.lastInput=now;p.lastSeen=now;p.lastHitUntil=now+8000;p.noiseUntil=0;p.seq=0;
+    p.lastInput=now;p.lastSeen=now;p.lastHitUntil=now+8000;p.noiseUntil=0;p.seq=0;p.moveCredit=0;
+    p.carrying=null;p.scareUntil=0;p.scareId=0;
   });
-  announce(room,"找到三台发电机，再到出口集合。奔跑会引来它。",now);
+  announce(room,"先找保险丝，每人只能带一枚。装入发电机后，按显示的顺序接通电路。",now);
 }
 function assessOutcome(room:Room,now:number) {
   if(room.phase!=="playing")return;
@@ -238,53 +271,125 @@ function assessOutcome(room:Room,now:number) {
     announce(room,escaped?`${escaped} 人成功逃出。走廊终于安静了。`:"所有人都倒下了。下次，别分得太远。",now);
   }
 }
+function floorPoints(grid:string[]):Point[] {
+  const result:Point[]=[];
+  for(let z=1;z<grid.length-1;z++)for(let x=1;x<grid[z].length-1;x++)if(grid[z][x]===".")result.push({x:x+.5,z:z+.5});
+  return result;
+}
+function standingPlayers(room:Room,now:number) {return room.players.filter(p=>!p.downed&&!p.escaped&&now-p.lastSeen<45000);}
+function sleepEntity(room:Room) {
+  for(const e of room.world.enemies){e.active=false;e.mode="dormant";e.targetId=null;e.memoryUntil=0;e.attackAt=0;e.attackTargetId=null;}
+}
+function wakeEntity(room:Room,now:number):boolean {
+  const enemy=room.world.enemies[0];if(!enemy)return false;
+  if(enemy.active)return true;
+  const players=standingPlayers(room,now);if(!players.length)return false;
+  const hidden=shuffled(floorPoints(room.world.grid)).filter(point=>players.every(p=>distance(point,p)>=5&&!lineOfSight(room.world.grid,point,p)));
+  // Never materialize in view or beside a player, even if all good cells are occupied.
+  const close=hidden.filter(point=>Math.min(...players.map(p=>distance(point,p)))<=11);
+  const point=close[0]??hidden[0];if(!point)return false;
+  enemy.x=point.x;enemy.z=point.z;enemy.active=true;enemy.mode="patrol";enemy.target={...point};enemy.lastPathAt=0;enemy.targetId=null;enemy.memoryUntil=0;enemy.attackAt=0;enemy.attackTargetId=null;
+  return true;
+}
+function beginWarning(room:Room,now:number) {
+  const previous=room.director.eventId?room.director.eventKind:null;
+  const kinds:Director["eventKind"][]=["power","whispers","stalker"];
+  const kind=shuffled(kinds.filter(k=>k!==previous))[0];
+  room.director={stage:"warning",eventId:room.director.eventId+1,eventKind:kind,stageUntil:now+randomMs(4000,7000),intensity:kind==="power"?.55:kind==="whispers"?.3:.45};
+  sleepEntity(room);
+  announce(room,kind==="power"?"灯在闪……电压正在下降。找好转角，先别冲刺。":kind==="whispers"?"墙后传来三声敲击。那不是你们中的任何人。": "远处有脚步，正在向这层靠近。保持安静，记住退路。",now);
+}
+function triggerDanger(room:Room,player:Player,now:number) {
+  player.noiseUntil=Math.max(player.noiseUntil,now+9000);
+  if(room.director.stage==="quiet"||room.director.stage==="recovery")beginWarning(room,now);
+  else if(room.director.stage==="hunt")room.director.stageUntil=Math.min(now+35000,room.director.stageUntil+5000);
+}
+function advanceDirector(room:Room,now:number) {
+  const d=room.director;
+  if(now<d.stageUntil)return;
+  // One transition per tick: a delayed request can never skip the warning window.
+  if(d.stage==="quiet"||d.stage==="recovery") {beginWarning(room,now);return;}
+  if(d.stage==="warning") {
+    d.stage="blackout";d.stageUntil=now+randomMs(d.eventKind==="power"?3000:2000,d.eventKind==="power"?5000:4000);d.intensity=d.eventKind==="power"?1:d.eventKind==="whispers"?.72:.85;
+    wakeEntity(room,now);
+    announce(room,d.eventKind==="power"?"主电源断了。黑暗里，有东西醒了。":d.eventKind==="whispers"?"敲击声停了。现在，听你身后的脚步。":"它进来了。别沿直线走，转角能遮住它的视线。",now);return;
+  }
+  if(d.stage==="blackout") {
+    d.stage="hunt";d.stageUntil=now+randomMs(20000,35000);d.intensity=d.eventKind==="power"?.95:d.eventKind==="whispers"?.6:.8;
+    wakeEntity(room,now);return;
+  }
+  d.stage="recovery";d.stageUntil=now+randomMs(45000,70000);d.intensity=.1;sleepEntity(room);
+  announce(room,"脚步渐渐远去。趁安静，把还没完成的任务做完。",now);
+}
+function dropFuse(room:Room,p:Player) {
+  if(!p.carrying)return;
+  const fuse=room.world.fuses.find(f=>f.id===p.carrying&&!f.used);
+  if(fuse){fuse.takenBy=null;fuse.x=p.x;fuse.z=p.z;}
+  p.carrying=null;
+}
+function moveEnemy(room:Room,enemy:Enemy,target:Point,speed:number,elapsed:number) {
+  let remaining=speed*elapsed;
+  const grid=room.world.grid;
+  let route=path(grid,enemy,target);
+  const center={x:Math.floor(enemy.x)+.5,z:Math.floor(enemy.z)+.5};
+  const first=route[0];
+  if(first&&distance(enemy,center)>.06&&Math.abs(first.x-enemy.x)>.1&&Math.abs(first.z-enemy.z)>.1)route=[center,...route];
+  if(lineOfSight(grid,enemy,target))route=[target];
+  let cursor=0;
+  while(remaining>.001&&cursor<route.length) {
+    const next=route[cursor],d=distance(enemy,next);
+    if(d<.025){cursor++;continue;}
+    const step=Math.min(remaining,.06,d),dx=(next.x-enemy.x)/d*step,dz=(next.z-enemy.z)/d*step;
+    if(canStand(grid,enemy.x+dx,enemy.z+dz,.15)){enemy.x+=dx;enemy.z+=dz;}
+    else if(canStand(grid,enemy.x+dx,enemy.z,.15))enemy.x+=dx;
+    else if(canStand(grid,enemy.x,enemy.z+dz,.15))enemy.z+=dz;
+    else break;
+    enemy.yaw=Math.atan2(dz,dx);remaining-=step;
+  }
+}
 export function advanceRoom(room:Room,now=Date.now()):void {
+  upgradeRoom(room,now);
   if(room.phase!=="playing")return;
   const elapsed=clamp((now-room.lastTick)/1000,0,1);room.lastTick=now;
   for(const player of room.players) {
-    // Recovery depends on elapsed simulation time; sprint drainage is applied on movement.
     if(player.noiseUntil<now)player.stamina=Math.min(100,player.stamina+elapsed*16);
+    if(player.carrying&&(player.downed||player.escaped||now-player.lastSeen>=45000))dropFuse(room,player);
   }
-  if(now<room.startedAt+8000){assessOutcome(room,now);return;}
-  const awake=room.world.generators.filter(g=>g.active).length;
-  const floors:Point[]=[];
-  for(let z=1;z<SIZE-1;z++)for(let x=1;x<SIZE-1;x++)if(room.world.grid[z][x]===".")floors.push({x:x+.5,z:z+.5});
+  assessOutcome(room,now);if(room.phase!=="playing")return;
+  const wasActive=room.world.enemies[0]?.active;
+  advanceDirector(room,now);
+  if(room.director.stage!=="blackout"&&room.director.stage!=="hunt")return;
+  if(!room.world.enemies[0]?.active)wakeEntity(room,now);
+  // The spawn snapshot itself always respects the five-cell unseen safety margin.
+  if(!wasActive)return;
+  const potential=standingPlayers(room,now),grid=room.world.grid;
+  const floors=floorPoints(grid);
   for(const enemy of room.world.enemies) {
-    const potential=room.players.filter(p=>!p.downed&&!p.escaped&&now-p.lastSeen<45000);
-    const sensed=potential.filter(p=>(distance(enemy,p)<7&&lineOfSight(room.world.grid,enemy,p))||(p.noiseUntil>now&&distance(enemy,p)<10));
+    if(!enemy.active)continue;
+    const sensed=potential.filter(p=>(distance(enemy,p)<8.5&&lineOfSight(grid,enemy,p))||(p.noiseUntil>now&&distance(enemy,p)<11));
     sensed.sort((a,b)=>distance(enemy,a)-distance(enemy,b));
-    const target=sensed[0];
-    enemy.mode=target?"hunt":"patrol";
-    if(target){enemy.target={x:target.x,z:target.z};}
-    else if(distance(enemy,enemy.target)<.3||enemy.lastPathAt===0) {
-      enemy.patrol=(enemy.patrol+43)%floors.length;
-      enemy.target=floors[enemy.patrol];
+    const sensedTarget=sensed[0];
+    if(sensedTarget){enemy.target={x:sensedTarget.x,z:sensedTarget.z};enemy.targetId=sensedTarget.id;enemy.memoryUntil=now+6000;}
+    const remembering=!!enemy.targetId&&now<enemy.memoryUntil&&potential.some(p=>p.id===enemy.targetId);
+    enemy.mode=sensedTarget||remembering?"hunt":"patrol";
+    if(!sensedTarget&&!remembering) {
+      enemy.targetId=null;
+      if(distance(enemy,enemy.target)<.35||enemy.lastPathAt===0){enemy.patrol=(enemy.patrol+randomMs(17,53))%floors.length;enemy.target=floors[enemy.patrol];}
     }
     enemy.lastPathAt=now;
-    const waypoints=path(room.world.grid,enemy,enemy.target);
-    // First centre the entity in its own cell before turning into a different corridor.
-    const center={x:Math.floor(enemy.x)+.5,z:Math.floor(enemy.z)+.5};
-    let next=waypoints[0]??enemy.target;
-    if(distance(enemy,center)>.06&&Math.abs(next.x-enemy.x)>.1&&Math.abs(next.z-enemy.z)>.1)next=center;
-    if(target&&lineOfSight(room.world.grid,enemy,target))next=target;
-    const speed=(target?1.15:.65)+awake*.1;
-    let remaining=speed*elapsed;
-    // Small samples prevent entities tunnelling through corners.
-    while(remaining>.001) {
-      const d=distance(enemy,next);if(d<.02)break;
-      const step=Math.min(remaining,.06,d),dx=(next.x-enemy.x)/d*step,dz=(next.z-enemy.z)/d*step;
-      if(canStand(room.world.grid,enemy.x+dx,enemy.z+dz,.15)){enemy.x+=dx;enemy.z+=dz;}
-      else if(canStand(room.world.grid,enemy.x+dx,enemy.z,.15))enemy.x+=dx;
-      else if(canStand(room.world.grid,enemy.x,enemy.z+dz,.15))enemy.z+=dz;
-      else break;
-      enemy.yaw=Math.atan2(dz,dx);remaining-=step;
+    const repaired=room.world.generators.filter(g=>g.active).length;
+    moveEnemy(room,enemy,enemy.target,enemy.mode==="hunt"?2.7+repaired*.05:1.25,elapsed);
+    const threatened=potential.filter(p=>distance(enemy,p)<2.4&&lineOfSight(grid,enemy,p)).sort((a,b)=>distance(enemy,a)-distance(enemy,b))[0];
+    if(!threatened){enemy.attackAt=0;enemy.attackTargetId=null;continue;}
+    if(enemy.attackTargetId!==threatened.id||!enemy.attackAt) {
+      enemy.attackTargetId=threatened.id;enemy.attackAt=now+1100;
+      announce(room,`${threatened.name}，它就在附近！转弯或冲刺，别停下！`,now);
     }
-    for(const p of potential) {
-      if(distance(enemy,p)<.6&&lineOfSight(room.world.grid,enemy,p)&&now>=p.lastHitUntil) {
-        p.hp=Math.max(0,p.hp-1);p.lastHitUntil=now+1600;
-        if(p.hp===0){p.downed=true;p.noiseUntil=0;announce(room,`${p.name} 倒下了！靠近后互动，可以扶起队友。`,now);}
-        else announce(room,`${p.name} 被发现了。转弯，甩开它！`,now);
-      }
+    if(now>=enemy.attackAt&&distance(enemy,threatened)<.65&&lineOfSight(grid,enemy,threatened)&&now>=threatened.lastHitUntil) {
+      threatened.hp=Math.max(0,threatened.hp-1);threatened.lastHitUntil=now+2200;threatened.scareUntil=now+750;threatened.scareId++;
+      enemy.attackAt=now+2200;
+      if(threatened.hp===0){threatened.downed=true;threatened.noiseUntil=0;threatened.moveCredit=0;dropFuse(room,threatened);announce(room,`${threatened.name} 倒下了！靠近互动救援，掉落的保险丝还在地上。`,now);}
+      else announce(room,`${threatened.name} 被抓到了。趁它停顿，冲到转角！`,now);
     }
   }
   assessOutcome(room,now);
@@ -293,40 +398,115 @@ function movePlayer(room:Room,p:Player,input:unknown,now:number) {
   if(!input||typeof input!=="object")throw new GameError("移动数据不完整。");
   const data=input as GameInput;
   if(![data.x,data.z,data.yaw,data.seq].every(v=>typeof v==="number"&&Number.isFinite(v))||!Number.isSafeInteger(data.seq)||data.seq<0||typeof data.sprint!=="boolean")throw new GameError("移动数据不正确。");
+  if(data.path!==undefined) {
+    if(!Array.isArray(data.path)||data.path.length<1||data.path.length>12||data.path.some(point=>!point||typeof point!=="object"||![point.x,point.z].every(v=>typeof v==="number"&&Number.isFinite(v))||point.x<0||point.z<0||point.x>room.world.width||point.z>room.world.height))throw new GameError("移动路径不正确。");
+    const tail=data.path[data.path.length-1];
+    if(Math.abs(tail.x-data.x)>.001001||Math.abs(tail.z-data.z)>.001001)throw new GameError("移动路径终点不一致。");
+  }
   if(data.seq<=p.seq)return;
   p.seq=data.seq;
   p.yaw=((data.yaw%(Math.PI*2))+Math.PI*2)%(Math.PI*2);
-  if(p.downed||p.escaped){p.lastInput=now;return;}
-  const dt=clamp((now-p.lastInput)/1000,0,1.0);p.lastInput=now;
+  if(p.downed||p.escaped){p.lastInput=now;p.moveCredit=0;return;}
+  const dt=clamp((now-p.lastInput)/1000,0,2.5);p.lastInput=now;
   const sprint=data.sprint&&p.stamina>1;
-  const allowance=(sprint?SPRINT_SPEED:WALK_SPEED)*dt;
-  const dx=data.x-p.x,dz=data.z-p.z,requested=Math.hypot(dx,dz);
-  const ratio=requested>allowance?allowance/requested:1;
-  const mx=dx*ratio,mz=dz*ratio,steps=Math.max(1,Math.ceil(Math.hypot(mx,mz)/.07));
-  const origin={x:p.x,z:p.z};
-  for(let i=0;i<steps;i++) {
-    const sx=mx/steps,sz=mz/steps;
-    if(canStand(room.world.grid,p.x+sx,p.z+sz)){p.x+=sx;p.z+=sz;}
-    else if(canStand(room.world.grid,p.x+sx,p.z))p.x+=sx;
-    else if(canStand(room.world.grid,p.x,p.z+sz))p.z+=sz;
+  const speed=sprint?SPRINT_SPEED:WALK_SPEED;
+  // Keep unused authoritative time across packet-arrival jitter. The bounded
+  // credit cannot be replenished by sending more packets at the same time.
+  const credit=Math.min(2.5,Math.max(0,p.moveCredit??0)+dt);
+  let budget=speed*credit,moved=0;
+  for(const point of data.path??[{x:data.x,z:data.z}]) {
+    if(budget<=0)break;
+    const dx=point.x-p.x,dz=point.z-p.z,requested=Math.hypot(dx,dz);
+    const length=Math.min(requested,budget),ratio=requested?length/requested:0;
+    const mx=dx*ratio,mz=dz*ratio,steps=Math.max(1,Math.ceil(length/.07));
+    for(let i=0;i<steps;i++) {
+      const sx=mx/steps,sz=mz/steps,oldX=p.x,oldZ=p.z;
+      if(canStand(room.world.grid,p.x+sx,p.z+sz)){p.x+=sx;p.z+=sz;}
+      else if(canStand(room.world.grid,p.x+sx,p.z)){p.x+=sx;}
+      else if(canStand(room.world.grid,p.x,p.z+sz)){p.z+=sz;}
+      moved+=Math.hypot(p.x-oldX,p.z-oldZ);
+    }
+    // Collision does not refund the requested travel budget for later waypoints.
+    budget-=length;
+    if(requested>length)break;
   }
-  if(sprint&&distance(origin,p)>.015){p.stamina=Math.max(0,p.stamina-dt*22);p.noiseUntil=now+700;}
+  p.moveCredit=budget/speed;
+  if(sprint&&moved>.015){p.stamina=Math.max(0,p.stamina-moved/speed*22);p.noiseUntil=now+700;}
 }
-function interact(room:Room,p:Player,now:number) {
+function requireStanding(p:Player) {
   if(p.downed)throw new GameError("你倒下了，等队友靠近救援。",409);
   if(p.escaped)throw new GameError("你已逃出，等队友汇合。",409);
-  const nearby=room.players.find(other=>other.id!==p.id&&other.downed&&distance(p,other)<1.3&&lineOfSight(room.world.grid,p,other));
-  if(nearby){nearby.downed=false;nearby.hp=2;nearby.lastHitUntil=now+6000;nearby.lastSeen=now;announce(room,`${p.name} 扶起了 ${nearby.name}。一起走。`,now);return;}
-  const generator=room.world.generators.find(g=>!g.active&&distance(p,g)<1.3&&lineOfSight(room.world.grid,p,g));
-  if(generator){generator.active=true;const count=room.world.generators.filter(g=>g.active).length;announce(room,count===3?"三台发电机已启动！出口打开了，去找绿色灯光。":`${p.name} 启动了发电机（${count}/3）。它们听见了。`,now);return;}
-  if(distance(p,room.world.exit)<1.3&&lineOfSight(room.world.grid,p,room.world.exit)) {
-    if(room.world.generators.some(g=>!g.active))throw new GameError("出口没有电。先启动三台发电机。",409);
-    p.escaped=true;p.noiseUntil=0;announce(room,`${p.name} 逃出了后室！其他人跟上。`,now);assessOutcome(room,now);return;
+}
+function near(room:Room,p:Player,point:Point) {return distance(p,point)<1.3&&lineOfSight(room.world.grid,p,point);}
+function unlockKeycard(room:Room,now:number) {
+  if(!room.world.generators.every(g=>g.active)||room.world.keycard)return;
+  const points=shuffled(floorPoints(room.world.grid));
+  const point=points.find(p=>distance(p,room.world.exit)>=4&&room.world.generators.every(g=>distance(p,g)>=3)&&room.players.every(other=>distance(p,other)>=3))??points.find(p=>distance(p,room.world.exit)>=3)!;
+  room.world.keycard={...point,collected:false,available:true};
+  room.mission={step:"keycard",hint:"电力已恢复。寻找新亮起的门禁卡，拿到后才能解锁出口。"};
+  announce(room,"三台发电机已修复！某处的门禁终端亮起了，先去找门禁卡。",now);
+}
+function repair(room:Room,p:Player,choice:unknown,now:number) {
+  requireStanding(p);
+  if(typeof choice!=="number"||!Number.isInteger(choice)||choice<0||choice>2)throw new GameError("请选择面板上的 1、2 或 3 号开关。");
+  const generator=room.world.generators.find(g=>!g.active&&near(room,p,g));
+  if(!generator)throw new GameError("靠近尚未修复的发电机，再操作电路。",409);
+  if(!generator.fuseInserted)throw new GameError("先找一枚保险丝，装入这台发电机。",409);
+  if(generator.sequence[generator.progress]!==choice) {
+    generator.progress=0;triggerDanger(room,p,now);
+    announce(room,"电路接错了！按面板线索重新操作。巨响惊动了走廊里的东西……",now);return;
   }
-  throw new GameError("靠近发电机、出口或倒下的队友，再按互动。",409);
+  generator.progress++;
+  if(generator.progress===3) {
+    generator.active=true;p.noiseUntil=Math.max(p.noiseUntil,now+5000);
+    const count=room.world.generators.filter(g=>g.active).length;
+    announce(room,`${p.name} 修好了发电机（${count}/3）。寻找下一枚保险丝。`,now);
+    unlockKeycard(room,now);
+  } else announce(room,`电路已接通 ${generator.progress}/3。继续按标记的顺序操作。`,now);
+}
+function interact(room:Room,p:Player,now:number) {
+  requireStanding(p);
+  const nearby=room.players.find(other=>other.id!==p.id&&other.downed&&near(room,p,other));
+  if(nearby){nearby.downed=false;nearby.hp=2;nearby.moveCredit=0;nearby.lastInput=now;nearby.lastHitUntil=now+6000;nearby.lastSeen=now;announce(room,`${p.name} 扶起了 ${nearby.name}。一起走。`,now);return;}
+  // A dropped fuse can share a generator's interaction radius. Empty-handed
+  // teammates must be able to recover it before the generator asks for a fuse.
+  const fuse=room.world.fuses.find(f=>!f.used&&!f.takenBy&&near(room,p,f));
+  if(fuse&&!p.carrying) {
+    p.carrying=fuse.id;fuse.takenBy=p.id;
+    if(room.firstFuseAt===null){room.firstFuseAt=now;if(room.director.stage==="quiet")room.director.stageUntil=Math.min(room.director.stageUntil,now+randomMs(10000,20000));}
+    announce(room,`${p.name} 找到了一枚保险丝。把它带到未修复的发电机。`,now);return;
+  }
+  const generator=room.world.generators.find(g=>!g.active&&near(room,p,g));
+  if(generator) {
+    if(generator.fuseInserted){announce(room,"保险丝已就位。按面板显示的顺序，依次点击三个电路开关。",now);return;}
+    const fuse=room.world.fuses.find(f=>f.id===p.carrying&&!f.used&&f.takenBy===p.id);
+    if(!fuse)throw new GameError("这台发电机缺少保险丝。先在走廊里找到一枚。",409);
+    fuse.used=true;fuse.takenBy=null;p.carrying=null;generator.fuseInserted=true;generator.progress=0;
+    announce(room,`${p.name} 装好了保险丝。读取面板线索，按顺序接通电路。`,now);return;
+  }
+  if(fuse&&p.carrying)throw new GameError("每人只能携带一枚保险丝。先装入一台发电机。",409);
+  const keycard=room.world.keycard;
+  if(keycard?.available&&!keycard.collected&&near(room,p,keycard)) {
+    keycard.collected=true;keycard.available=false;room.mission={step:"escape",hint:"门禁卡已取得。所有人前往绿色出口，靠近后互动撤离。"};
+    announce(room,`${p.name} 取得了门禁卡！出口已授权，全员撤离！`,now);return;
+  }
+  if(near(room,p,room.world.exit)) {
+    if(room.world.generators.some(g=>!g.active))throw new GameError("出口没有电。先装入保险丝并修复三台发电机。",409);
+    if(!keycard?.collected)throw new GameError("门禁仍然锁着。先找到新出现的门禁卡。",409);
+    dropFuse(room,p);p.escaped=true;p.noiseUntil=0;p.moveCredit=0;announce(room,`${p.name} 逃出了后室！其他人跟上。`,now);assessOutcome(room,now);return;
+  }
+  throw new GameError("靠近保险丝、发电机、门禁卡、出口或倒下的队友，再按互动。",409);
 }
 export function applyAction(room:Room,token:unknown,request:GameRequest,now=Date.now()):void {
   const p=touchPlayer(room,token,now);
+  // Input describes movement that happened before this request reached us.
+  // Validate and apply that movement before contact damage, so a lawful retreat
+  // is not hit at its stale position. Expired rounds still advance/finish first.
+  if(request.action==="input"&&room.phase==="playing"&&now<room.deadline) {
+    movePlayer(room,p,request.input,now);
+    advanceRoom(room,now);
+    return;
+  }
   advanceRoom(room,now);
   const host=()=>{if(room.hostId!==p.id)throw new GameError("这个操作需要房主来完成。",403);};
   switch(request.action) {
@@ -344,12 +524,15 @@ export function applyAction(room:Room,token:unknown,request:GameRequest,now=Date
     case "interact":
       if(room.phase!=="playing")throw new GameError("当前不在游戏中。",409);
       interact(room,p,now);break;
+    case "repair":
+      if(room.phase!=="playing")throw new GameError("当前不在游戏中。",409);
+      repair(room,p,request.choice,now);break;
     case "restart":
       host();if(room.phase!=="won"&&room.phase!=="lost")throw new GameError("先完成当前这局。",409);
-      room.phase="lobby";room.world=makeWorld();room.deadline=0;room.startedAt=0;
-      for(const other of room.players){other.ready=false;other.hp=3;other.downed=false;other.escaped=false;other.stamina=100;other.seq=0;other.x=room.world.spawn.x;other.z=room.world.spawn.z;other.yaw=initialViewYaw(room.world.grid,other);}
+      room.phase="lobby";resetObjectives(room,now);
       announce(room,"新的走廊出现了。准备好，再一起进去。",now);break;
     case "leave":
+      dropFuse(room,p);
       room.players=room.players.filter(other=>other.id!==p.id);
       if(room.hostId===p.id)room.hostId=room.players[0]?.id??"";
       if(!room.players.length)room.expiresAt=now;
@@ -361,7 +544,7 @@ export function applyAction(room:Room,token:unknown,request:GameRequest,now=Date
 export function publicRoom(room:Room,token:string,now=Date.now()):PublicRoom {
   const own=authenticate(room,token);
   return {code:room.code,phase:room.phase,hostId:room.hostId,ownId:own.id,serverNow:now,deadline:room.deadline,
-    players:room.players.map(({token:_token,lastSeen,lastInput:_lastInput,noiseUntil:_noiseUntil,...p})=>({...p,stamina:Math.round(p.stamina),connected:now-lastSeen<15000})),
-    world:{...room.world,enemies:room.world.enemies.map(({patrol:_patrol,target:_target,lastPathAt:_lastPathAt,...enemy})=>enemy)},
-    event:room.event,stats:{activated:room.world.generators.filter(g=>g.active).length,total:3,escaped:room.players.filter(p=>p.escaped).length,totalPlayers:room.players.length,remainingSeconds:room.phase==="lobby"?420:Math.max(0,Math.ceil((room.deadline-now)/1000))}};
+    players:room.players.map(({token:_token,lastSeen,lastInput:_lastInput,noiseUntil:_noiseUntil,moveCredit:_moveCredit,...p})=>({...p,stamina:Math.round(p.stamina),connected:now-lastSeen<15000})),
+    world:{...room.world,enemies:room.world.enemies.map(({patrol:_patrol,target:_target,lastPathAt:_lastPathAt,targetId:_targetId,memoryUntil:_memoryUntil,attackAt:_attackAt,attackTargetId:_attackTargetId,...enemy})=>enemy)},
+    event:room.event,director:room.director,mission:room.mission,stats:{activated:room.world.generators.filter(g=>g.active).length,total:3,escaped:room.players.filter(p=>p.escaped).length,totalPlayers:room.players.length,remainingSeconds:room.phase==="lobby"?ROUND_MS/1000:Math.max(0,Math.ceil((room.deadline-now)/1000))}};
 }
