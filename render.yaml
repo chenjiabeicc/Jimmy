@@ -1,0 +1,20 @@
+# Deploy this repository as one free Node web service.
+# Room data is intentionally ephemeral on Render's free plan; no paid disk is created.
+services:
+  - type: web
+    name: backrooms-404
+    runtime: node
+    plan: free
+    autoDeployTrigger: off
+    buildCommand: npm ci --include=dev && npm run typecheck && npm run build
+    startCommand: npm start
+    healthCheckPath: /healthz
+    envVars:
+      - key: NODE_VERSION
+        value: "24"
+      - key: NODE_ENV
+        value: production
+      - key: HOST
+        value: "0.0.0.0"
+      - key: DATA_DIR
+        value: /tmp/backrooms-404-data

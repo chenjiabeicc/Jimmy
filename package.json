@@ -1,0 +1,34 @@
+{
+  "name": "backrooms-404",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Independent four-player browser horror game",
+  "type": "module",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "build": "vite build && node scripts/build-server.mjs",
+    "start": "node dist/server.mjs",
+    "dev": "vite --host 127.0.0.1",
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-transform-types tests/test-engine.mjs",
+    "test:api": "node tests/test-api.mjs",
+    "test:server": "node tests/test-server.mjs"
+  },
+  "dependencies": {
+    "react": "19.2.6",
+    "react-dom": "19.2.6",
+    "three": "0.180.0"
+  },
+  "devDependencies": {
+    "@types/node": "22.19.19",
+    "@types/react": "19.2.14",
+    "@types/react-dom": "19.2.3",
+    "@types/three": "0.180.0",
+    "@vitejs/plugin-react": "6.0.2",
+    "esbuild": "0.28.0",
+    "typescript": "5.9.3",
+    "vite": "8.0.13"
+  }
+}
