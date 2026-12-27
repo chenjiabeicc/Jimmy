@@ -4,6 +4,7 @@ import { resolve, join } from 'node:path';
 import {
   GameError, type Room, type GameRequest, createRoom, joinRoom,
   touchPlayer, advanceRoom, applyAction, publicRoom,
+  authenticate as authenticatePlayer,
 } from '../lib/game.js';
 
 const dataDirectory = resolve(process.env.DATA_DIR || './data');
@@ -37,6 +38,18 @@ function normalizedCode(value: unknown): string {
 function randomCode(): string {
   const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   return Array.from(crypto.getRandomValues(new Uint8Array(6)), byte => alphabet[byte % alphabet.length]).join('');
+}
+
+// Communications authenticate against the same room membership without ticking
+// the simulation, keeping a player online, or making any database writes.
+export function authenticate(code: unknown, token: unknown) {
+  if (typeof token !== 'string' || token.length > 128) throw new GameError('房间身份已失效，请重新加入。', 403);
+  const normalized = normalizedCode(code);
+  const row = findRoom.get(normalized) as StoredRoom | undefined;
+  if (!row || row.expires_at <= Date.now()) throw new GameError('房间不存在或已经过期。', 404);
+  const room = JSON.parse(row.data) as Room;
+  const player = authenticatePlayer(room, token);
+  return { code: room.code, roomCreatedAt: room.createdAt, playerId: player.id, name: player.name };
 }
 
 // SQLite transactions are synchronous: a room change is committed as one unit,

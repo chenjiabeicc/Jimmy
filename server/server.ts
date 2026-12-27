@@ -5,6 +5,7 @@ import { dirname, extname, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GameError, type GameRequest } from '../lib/game.js';
 import { getRoom, postRoom, closeStore } from './store.js';
+import { attachCommunications } from './comms.js';
 
 const port = Number(process.env.PORT || 3000);
 if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('PORT must be an integer from 1 to 65535.');
@@ -126,7 +127,9 @@ const server = createServer(async (request, response) => {
       if (request.method === 'POST') {
         if (!allowedOrigin(request)) throw new GameError('请从游戏页面操作。', 403);
         const body = await readBody(request);
-        json(response, 200, postRoom(body)); return;
+        const result = postRoom(body);
+        if (body.action === 'leave') communications.revalidate(body.code);
+        json(response, 200, result); return;
       }
       response.setHeader('Allow', 'GET, POST'); json(response, 405, { error: '请求方法不支持。' }); return;
     }
@@ -144,6 +147,7 @@ const server = createServer(async (request, response) => {
     }
   }
 });
+const communications = attachCommunications(server, allowedOrigin);
 server.requestTimeout = 15_000;
 server.headersTimeout = 10_000;
 server.keepAliveTimeout = 5_000;
@@ -153,6 +157,7 @@ let shuttingDown = false;
 function shutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
+  communications.close();
   server.close(() => { closeStore(); process.exit(0); });
   server.closeIdleConnections();
   const force = setTimeout(() => { server.closeAllConnections(); closeStore(); process.exit(0); }, 5000);
@@ -160,4 +165,4 @@ function shutdown() {
 }
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
-server.on('error', error => { console.error('Server failed:', error.message); closeStore(); process.exit(1); });
+server.on('error', error => { console.error('Server failed:', error.message); communications.close(); closeStore(); process.exit(1); });
