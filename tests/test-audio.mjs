@@ -24,11 +24,11 @@ class Buffer {
 }
 const contexts = [];
 class Context {
-  state = 'suspended'; sampleRate = 1000; currentTime = 0; destination = new Node(); sources = []; gains = []; nodes = []; closes = 0;
+  state = 'suspended'; sampleRate = 1000; currentTime = 0; destination = new Node(); sources = []; gains = []; nodes = []; panners = []; filters = []; closes = 0;
   constructor() { contexts.push(this); }
   createGain() { const n = new Node(); n.gain = new Param(); this.gains.push(n); return n; }
-  createBiquadFilter() { const n = new Node(); n.frequency = new Param(); n.Q = new Param(); return n; }
-  createStereoPanner() { const n = new Node(); n.pan = new Param(); return n; }
+  createBiquadFilter() { const n = new Node(); n.frequency = new Param(); n.Q = new Param(); this.filters.push(n); return n; }
+  createStereoPanner() { const n = new Node(); n.pan = new Param(); this.panners.push(n); return n; }
   createDynamicsCompressor() { const n = new Node(); for (const k of ['threshold', 'ratio', 'knee', 'attack', 'release']) n[k] = new Param(); this.nodes.push(n); return n; }
   createBufferSource() { const n = new Source(); this.sources.push(n); return n; }
   createOscillator() { const n = new Source(); this.sources.push(n); return n; }
@@ -94,4 +94,57 @@ globalThis.fetch = async () => { throw Error('offline'); };
 const offline = createHorrorAudio(); await offline.unlock(); await tick(); const offlineCtx = contexts[2];
 offline.update({ ...frame, moving: true }); assert.equal(offlineCtx.sources.length, 3); offline.destroy();
 assert.equal(micRequests, 0);
-console.log('audio: generated layers, smooth stage mix, event edges, no autoplay/mic, background mute, cleanup, late decode, and offline Foley passed');
+// Directional ambush cues and near pursuit use the existing original score only.
+Context.prototype.decodeAudioData = async () => new Buffer(1, 45000, 1000);
+globalThis.fetch = async () => ({ ok: true, arrayBuffer: async () => new ArrayBuffer(1) });
+const pursuitAudio = createHorrorAudio(); await pursuitAudio.unlock(); await tick(); const pc = contexts.at(-1);
+pursuitAudio.update(frame);
+const cueCount = () => pc.sources.slice(2).filter(s => !(s.buffer?.duration > 10 && s.buffer?.duration < 20)).length;
+const ambush = { ...frame, ambushCueId: 10, ambushPhase: 'windup', enemyPan: -.8 };
+pursuitAudio.update(ambush);
+assert.equal(cueCount(), 3, 'Windup is one scrape, air intake, and edited original low grunt');
+assert.ok(pc.panners.slice(-3).every(n => n.pan.value === -.8), 'Telegraph originates from the enemy direction');
+for (let n = 0; n < 100; n++) pursuitAudio.update(ambush);
+assert.equal(cueCount(), 3, 'Duplicate windup frames do not repeat cues');
+pursuitAudio.update({ ...ambush, ambushPhase: 'rush' });
+assert.equal(cueCount(), 14, 'Same cue ID may advance once to three approaching footfalls and collision air');
+assert.ok(pc.panners.slice(-11).some(n => Math.abs(n.pan.value) < .5), 'Rush approaches the listener spatially');
+pursuitAudio.update({ ...ambush, ambushPhase: 'rush' }); pursuitAudio.update(ambush);
+assert.equal(cueCount(), 14, 'Neither rush duplicates nor a repeated windup phase can replay this ID');
+const far = { ...ambush, ambushCueId: 11, ambushPhase: undefined };
+pursuitAudio.update(far); pursuitAudio.update({ ...far, ambushPhase: 'windup' }); pursuitAudio.update({ ...far, ambushPhase: 'rush' });
+assert.equal(cueCount(), 14, 'A far-away ID is consumed even without an audible phase');
+pursuitAudio.update(ambush); pursuitAudio.update({ ...ambush, ambushPhase: 'rush' });
+assert.equal(cueCount(), 14, 'Switching back to an earlier entity/cue does not replay consumed phases');
+pursuitAudio.setEnabled(false);
+pursuitAudio.update({ ...ambush, ambushCueId: 12 }); pursuitAudio.update({ ...ambush, ambushCueId: 12, ambushPhase: 'rush' });
+pursuitAudio.setEnabled(true); pursuitAudio.update({ ...ambush, ambushCueId: 12, ambushPhase: 'rush' });
+assert.equal(cueCount(), 14, 'Disabled cues are not replayed on unmute');
+document.hidden = true; listeners.get('visibilitychange')();
+// Simulate a browser that delivers no animation frames for the entire hidden period.
+document.hidden = false; listeners.get('visibilitychange')();
+pursuitAudio.update({ ...ambush, ambushCueId: 13, ambushPhase: 'rush' });
+pursuitAudio.update({ ...ambush, ambushCueId: 13, ambushPhase: 'rush' });
+assert.equal(cueCount(), 14, 'First visible snapshot cannot replay a hidden ambush');
+pc.currentTime = 2; pursuitAudio.update({ ...frame, ambushPhase: 'recover' });
+const chase = { ...frame, pursuit: .2, enemyPan: -.5, ambushPhase: 'chase', ambushCueId: 14 };
+pc.currentTime = 2.4; pursuitAudio.update(chase); assert.equal(cueCount(), 14);
+pc.currentTime = 2.66; pursuitAudio.update(chase); assert.equal(cueCount(), 17, 'Distant pursuit has a sparse, distinct three-part footstep');
+const farScuff = pc.filters.at(-1).frequency.value;
+pc.currentTime = 2.99; pursuitAudio.update({ ...chase, pursuit: .95, enemyPan: .75 });
+assert.equal(cueCount(), 20, 'Near pursuit permits a shorter 330 ms step interval');
+assert.ok(pc.filters.at(-1).frequency.value > farScuff, 'Approach increases high-frequency sole detail, not only volume');
+assert.ok(pc.panners.slice(-3).every(n => n.pan.value > .7 && n.pan.value < .8));
+pc.currentTime = 3.4; pursuitAudio.update({ ...chase, pursuit: .95, enemyPan: .75 });
+assert.equal(cueCount(), 25, 'Near pursuit adds shaped breathing and a short original nonverbal exhale');
+assert.equal(pc.sources.at(-1).buffer.duration, 45, 'Exhale is an edit of the existing decoded original');
+assert.ok(pc.sources.at(-1).playbackRate.value > 1);
+for (let n = 0; n < 100; n++) pursuitAudio.update({ ...chase, pursuit: .95, enemyPan: .75 });
+assert.equal(cueCount(), 25, 'Pursuit does not queue extra steps or breaths on duplicate animation frames');
+assert.equal(pc.gains[0].gain.value, .42); assert.equal(pc.nodes[0].threshold.value, -12, 'Existing headroom and limiter preserved');
+pursuitAudio.update({ ...chase, pursuit: NaN, enemyPan: Infinity });
+assert.ok(pc.panners.every(n => Number.isFinite(n.pan.value) && Math.abs(n.pan.value) <= 1));
+pursuitAudio.destroy();
+assert.equal(pc.closes, 1); assert.equal(listeners.size, 0); assert.ok(pc.sources.every(n => n.stops.length > 0));
+assert.equal(micRequests, 0);
+console.log('audio: layers, event edges, ambush direction/deduplication, pursuit cadence/breath, distant/hidden cue suppression, limiter, no mic, cleanup, and offline Foley passed');

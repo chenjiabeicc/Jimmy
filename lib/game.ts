@@ -7,7 +7,11 @@ export type Fuse = Point & { id: string; takenBy: string | null; used: boolean }
 export type Keycard = Point & { collected: boolean; available: boolean };
 export type Director = { stage: "quiet" | "warning" | "blackout" | "hunt" | "recovery"; eventId: number; eventKind: "power" | "whispers" | "stalker"; stageUntil: number; intensity: number };
 export type Mission = { step: "fuses" | "keycard" | "escape"; hint: string };
-export type PublicEnemy = Point & { id: string; yaw: number; mode: "dormant" | "patrol" | "hunt"; active: boolean };
+export type PublicEnemy = Point & {
+  id: string; yaw: number; mode: "dormant" | "patrol" | "hunt"; active: boolean;
+  motion: "stalk" | "windup" | "rush" | "chase" | "recover";
+  motionUntil: number; cueId: number; cueTargetId: string | null;
+};
 export type PublicPlayer = Point & {
   id: string; name: string; color: number; ready: boolean; yaw: number;
   hp: number; stamina: number; downed: boolean; escaped: boolean;
@@ -28,8 +32,13 @@ export type PublicRoom = {
 };
 export type Player = Omit<PublicPlayer, "connected"> & {
   token: string; lastSeen: number; lastInput: number; noiseUntil: number; moveCredit: number;
+  lastScareAt: number; lastScareEventId: number;
 };
-type Enemy = PublicEnemy & { patrol: number; target: Point; lastPathAt: number; targetId: string | null; memoryUntil: number; attackAt: number; attackTargetId: string | null };
+type Enemy = PublicEnemy & {
+  patrol: number; target: Point; lastPathAt: number; targetId: string | null;
+  memoryUntil: number; attackAt: number; attackTargetId: string | null;
+  ambushCooldownUntil: number; rushTarget: Point | null;
+};
 export type Room = {
   code: string; phase: Phase; hostId: string; players: Player[];
   createdAt: number; expiresAt: number; deadline: number; lastTick: number;
@@ -184,7 +193,7 @@ function makeWorld(): Room["world"] {
   const enemyPoints=distant.filter(({p})=>distance(p,spawn)>12).map(({p})=>p);
   const enemies:Enemy[]=[0].map((i)=>{
     const p=enemyPoints[Math.min(enemyPoints.length-1,i*Math.floor(enemyPoints.length/2))]??exit;
-    return {...p,id:`entity-${i+1}`,yaw:0,mode:"dormant",active:false,patrol:i*17,target:{...p},lastPathAt:0,targetId:null,memoryUntil:0,attackAt:0,attackTargetId:null};
+    return {...p,id:`entity-${i+1}`,yaw:0,mode:"dormant",active:false,motion:"stalk",motionUntil:0,cueId:0,cueTargetId:null,patrol:i*17,target:{...p},lastPathAt:0,targetId:null,memoryUntil:0,attackAt:0,attackTargetId:null,ambushCooldownUntil:0,rushTarget:null};
   });
   const fuses:Fuse[]=[];
   for(let i=0;i<3;i++) {
@@ -198,7 +207,7 @@ function makeWorld(): Room["world"] {
 function makePlayer(name: string, color: number, spawn: Point, now: number, yaw: number): Player {
   return {id:crypto.randomUUID(),token:crypto.randomUUID(),name,color,ready:false,
     ...spawn,yaw,hp:3,stamina:100,downed:false,escaped:false,seq:0,
-    lastHitUntil:now+8000,lastSeen:now,lastInput:now,noiseUntil:0,moveCredit:0,carrying:null,scareUntil:0,scareId:0};
+    lastHitUntil:now+8000,lastSeen:now,lastInput:now,noiseUntil:0,moveCredit:0,carrying:null,scareUntil:0,scareId:0,lastScareAt:0,lastScareEventId:-1};
 }
 export function createRoom(code:string,name:string,now=Date.now()):{room:Room;token:string} {
   const world=makeWorld(),player=makePlayer(normalizeName(name),0,world.spawn,now,initialViewYaw(world.grid,world.spawn));
@@ -240,10 +249,19 @@ function announce(room:Room,text:string,now:number) {room.event={text,until:now+
 function resetObjectives(room:Room,now:number) {
   room.world=makeWorld();room.deadline=0;room.startedAt=0;room.lastTick=now;
   room.director=initialDirector();room.mission=initialMission();room.firstFuseAt=null;
-  for(const p of room.players){p.ready=false;p.hp=3;p.downed=false;p.escaped=false;p.stamina=100;p.seq=0;p.carrying=null;p.scareId=0;p.scareUntil=0;p.noiseUntil=0;p.moveCredit=0;p.x=room.world.spawn.x;p.z=room.world.spawn.z;p.yaw=initialViewYaw(room.world.grid,p);}
+  for(const p of room.players){p.ready=false;p.hp=3;p.downed=false;p.escaped=false;p.stamina=100;p.seq=0;p.carrying=null;p.scareId=0;p.scareUntil=0;p.lastScareAt=0;p.lastScareEventId=-1;p.noiseUntil=0;p.moveCredit=0;p.x=room.world.spawn.x;p.z=room.world.spawn.z;p.yaw=initialViewYaw(room.world.grid,p);}
 }
 function upgradeRoom(room:Room,now:number) {
-  if(room.director&&room.world.fuses&&room.world.enemies.length===1&&'active' in room.world.enemies[0])return;
+  if(room.director&&room.world.fuses&&room.world.enemies.length===1&&'active' in room.world.enemies[0]) {
+    for(const enemy of room.world.enemies)initializeMotion(enemy,now);
+    for(const player of room.players) {
+      // Preserve an existing round's latest scare and suppress another overlay
+      // in that event when loading an older SQLite player record.
+      if(!Number.isFinite(player.lastScareAt))player.lastScareAt=Math.max(0,(player.scareUntil||0)-750);
+      if(!Number.isSafeInteger(player.lastScareEventId))player.lastScareEventId=player.scareId>0?room.director.eventId:-1;
+    }
+    return;
+  }
   room.phase="lobby";resetObjectives(room,now);
   announce(room,"任务已更新：保险丝、电路维修与门禁卡。请重新准备后开始。",now);
 }
@@ -255,7 +273,7 @@ function start(room:Room,now:number) {
     p.x=room.world.spawn.x+offsets[i][0];p.z=room.world.spawn.z+offsets[i][1];
     p.yaw=initialViewYaw(room.world.grid,p);p.hp=3;p.stamina=100;p.downed=false;p.escaped=false;
     p.lastInput=now;p.lastSeen=now;p.lastHitUntil=now+8000;p.noiseUntil=0;p.seq=0;p.moveCredit=0;
-    p.carrying=null;p.scareUntil=0;p.scareId=0;
+    p.carrying=null;p.scareUntil=0;p.scareId=0;p.lastScareAt=0;p.lastScareEventId=-1;
   });
   announce(room,"先找保险丝，每人只能带一枚。装入发电机后，按显示的顺序接通电路。",now);
 }
@@ -277,19 +295,65 @@ function floorPoints(grid:string[]):Point[] {
   return result;
 }
 function standingPlayers(room:Room,now:number) {return room.players.filter(p=>!p.downed&&!p.escaped&&now-p.lastSeen<45000);}
+function watchingPlayers(room:Room,now:number) {return room.players.filter(p=>now-p.lastSeen<45000);}
+function initializeMotion(enemy:Enemy,now:number) {
+  // An existing SQLite round receives only new AI defaults, never new objectives
+  // or a reset. A short grace period avoids surprising an already-active room.
+  if(!["stalk","windup","rush","chase","recover"].includes(enemy.motion))enemy.motion=enemy.active&&enemy.mode==="hunt"?"chase":"stalk";
+  if(!Number.isFinite(enemy.motionUntil))enemy.motionUntil=0;
+  if(!Number.isSafeInteger(enemy.cueId)||enemy.cueId<0)enemy.cueId=0;
+  if(typeof enemy.cueTargetId!=="string")enemy.cueTargetId=null;
+  if(!Number.isFinite(enemy.ambushCooldownUntil))enemy.ambushCooldownUntil=now+16000;
+  if(!enemy.rushTarget||!Number.isFinite(enemy.rushTarget.x)||!Number.isFinite(enemy.rushTarget.z))enemy.rushTarget=null;
+}
+function cornerRoute(grid:string[],from:Point,to:Point):Point[]|null {
+  if(lineOfSight(grid,from,to))return null;
+  const route=path(grid,from,to);
+  if(route.length<3||route.length>10)return null;
+  let previous={x:Math.floor(from.x)+.5,z:Math.floor(from.z)+.5};
+  let lastDirection:Point|null=null,firstTurn=-1;
+  for(let i=0;i<route.length;i++) {
+    const point=route[i],direction={x:Math.sign(point.x-previous.x),z:Math.sign(point.z-previous.z)};
+    if(lastDirection&&(direction.x!==lastDirection.x||direction.z!==lastDirection.z)){firstTurn=i;break;}
+    lastDirection=direction;previous=point;
+  }
+  // The entity must actually round a nearby bend, not sprint an arbitrary
+  // straight corridor or choose a long maze detour that never reaches the corner.
+  return firstTurn>=1&&firstTurn<=4?route:null;
+}
 function sleepEntity(room:Room) {
-  for(const e of room.world.enemies){e.active=false;e.mode="dormant";e.targetId=null;e.memoryUntil=0;e.attackAt=0;e.attackTargetId=null;}
+  for(const e of room.world.enemies){e.active=false;e.mode="dormant";e.motion="stalk";e.motionUntil=0;e.cueTargetId=null;e.rushTarget=null;e.targetId=null;e.memoryUntil=0;e.attackAt=0;e.attackTargetId=null;}
 }
 function wakeEntity(room:Room,now:number):boolean {
   const enemy=room.world.enemies[0];if(!enemy)return false;
   if(enemy.active)return true;
   const players=standingPlayers(room,now);if(!players.length)return false;
-  const hidden=shuffled(floorPoints(room.world.grid)).filter(point=>players.every(p=>distance(point,p)>=5&&!lineOfSight(room.world.grid,point,p)));
+  const watchers=watchingPlayers(room,now);
+  const hidden=shuffled(floorPoints(room.world.grid)).filter(point=>watchers.every(p=>distance(point,p)>=5&&!lineOfSight(room.world.grid,point,p)));
   // Never materialize in view or beside a player, even if all good cells are occupied.
   const close=hidden.filter(point=>Math.min(...players.map(p=>distance(point,p)))<=11);
-  const point=close[0]??hidden[0];if(!point)return false;
-  enemy.x=point.x;enemy.z=point.z;enemy.active=true;enemy.mode="patrol";enemy.target={...point};enemy.lastPathAt=0;enemy.targetId=null;enemy.memoryUntil=0;enemy.attackAt=0;enemy.attackTargetId=null;
+  const corner=hidden.find(point=>players.some(p=>cornerRoute(room.world.grid,point,p)));
+  const point=corner??close[0]??hidden[0];if(!point)return false;
+  enemy.x=point.x;enemy.z=point.z;enemy.active=true;enemy.mode="patrol";enemy.motion="stalk";enemy.motionUntil=0;enemy.cueTargetId=null;enemy.rushTarget=null;enemy.target={...point};enemy.lastPathAt=0;enemy.targetId=null;enemy.memoryUntil=0;enemy.attackAt=0;enemy.attackTargetId=null;
   return true;
+}
+function prepareAmbush(room:Room,enemy:Enemy,now:number):boolean {
+  if(now<enemy.ambushCooldownUntil)return false;
+  const watchers=watchingPlayers(room,now),grid=room.world.grid;
+  if(watchers.some(p=>distance(enemy,p)<2.5||lineOfSight(grid,enemy,p)))return false;
+  const options=standingPlayers(room,now).filter(p=>distance(enemy,p)<=8.5).map(player=>({player,route:cornerRoute(grid,enemy,player)})).filter(item=>item.route!==null);
+  options.sort((a,b)=>a.route!.length-b.route!.length);
+  const target=options[0]?.player;if(!target)return false;
+  enemy.motion="windup";enemy.motionUntil=now+randomMs(900,1200);enemy.cueId++;enemy.cueTargetId=target.id;enemy.mode="hunt";
+  enemy.ambushCooldownUntil=now+randomMs(14000,20000);
+  enemy.rushTarget={x:target.x,z:target.z};enemy.target={...enemy.rushTarget};enemy.targetId=target.id;enemy.memoryUntil=now+6000;
+  enemy.attackAt=0;enemy.attackTargetId=null;
+  announce(room,`${target.name}，拐角后有吸气声……别站在那条走廊上！`,now);
+  return true;
+}
+function recoverEntity(enemy:Enemy,now:number,minMs=800,maxMs=1200) {
+  enemy.motion="recover";enemy.motionUntil=now+randomMs(minMs,maxMs);
+  enemy.rushTarget=null;enemy.attackAt=0;enemy.attackTargetId=null;
 }
 function beginWarning(room:Room,now:number) {
   const previous=room.director.eventId?room.director.eventKind:null;
@@ -327,24 +391,56 @@ function dropFuse(room:Room,p:Player) {
   if(fuse){fuse.takenBy=null;fuse.x=p.x;fuse.z=p.z;}
   p.carrying=null;
 }
-function moveEnemy(room:Room,enemy:Enemy,target:Point,speed:number,elapsed:number) {
+function approachFraction(from:Point,dx:number,dz:number,players:Player[]):number {
+  // Stop the entity's own movement at a visible contact distance. This never
+  // pushes a player or blocks their input, including walking into the entity.
+  const radius=.58,lengthSquared=dx*dx+dz*dz;
+  if(lengthSquared<1e-12)return 0;
+  let fraction=1;
+  for(const player of players) {
+    const ox=from.x-player.x,oz=from.z-player.z;
+    const dot=ox*dx+oz*dz,outside=ox*ox+oz*oz-radius*radius;
+    if(outside<=1e-10) {
+      // If a player stepped closer, the entity may move away but never burrow
+      // farther into the camera while pursuing that player.
+      if(dot<0)fraction=0;
+      continue;
+    }
+    const discriminant=dot*dot-lengthSquared*outside;
+    if(dot>=0||discriminant<=0)continue;
+    const contact=(-dot-Math.sqrt(discriminant))/lengthSquared;
+    if(contact>=0&&contact<fraction)fraction=contact;
+  }
+  return fraction;
+}
+function moveEnemy(room:Room,enemy:Enemy,target:Point,speed:number,elapsed:number,players:Player[]) {
   let remaining=speed*elapsed;
   const grid=room.world.grid;
   let route=path(grid,enemy,target);
   const center={x:Math.floor(enemy.x)+.5,z:Math.floor(enemy.z)+.5};
   const first=route[0];
   if(first&&distance(enemy,center)>.06&&Math.abs(first.x-enemy.x)>.1&&Math.abs(first.z-enemy.z)>.1)route=[center,...route];
-  if(lineOfSight(grid,enemy,target))route=[target];
+  // Seeing through the inside edge of a bend does not mean a body fits along
+  // that diagonal. Only shortcut when the entity's full collision radius fits.
+  const directSteps=Math.max(1,Math.ceil(distance(enemy,target)/.06));
+  let bodyClear=true;
+  for(let i=1;i<=directSteps;i++)if(!canStand(grid,enemy.x+(target.x-enemy.x)*i/directSteps,enemy.z+(target.z-enemy.z)*i/directSteps,.15)){bodyClear=false;break;}
+  if(bodyClear)route=[target];
   let cursor=0;
   while(remaining>.001&&cursor<route.length) {
     const next=route[cursor],d=distance(enemy,next);
     if(d<.025){cursor++;continue;}
-    const step=Math.min(remaining,.06,d),dx=(next.x-enemy.x)/d*step,dz=(next.z-enemy.z)/d*step;
-    if(canStand(grid,enemy.x+dx,enemy.z+dz,.15)){enemy.x+=dx;enemy.z+=dz;}
-    else if(canStand(grid,enemy.x+dx,enemy.z,.15))enemy.x+=dx;
-    else if(canStand(grid,enemy.x,enemy.z+dz,.15))enemy.z+=dz;
-    else break;
+    const step=Math.min(remaining,.06,d);
+    let dx=(next.x-enemy.x)/d*step,dz=(next.z-enemy.z)/d*step;
+    if(!canStand(grid,enemy.x+dx,enemy.z+dz,.15)) {
+      if(canStand(grid,enemy.x+dx,enemy.z,.15))dz=0;
+      else if(canStand(grid,enemy.x,enemy.z+dz,.15))dx=0;
+      else break;
+    }
+    const fraction=approachFraction(enemy,dx,dz,players);
+    enemy.x+=dx*fraction;enemy.z+=dz*fraction;
     enemy.yaw=Math.atan2(dz,dx);remaining-=step;
+    if(fraction<1)break;
   }
 }
 export function advanceRoom(room:Room,now=Date.now()):void {
@@ -366,19 +462,40 @@ export function advanceRoom(room:Room,now=Date.now()):void {
   const floors=floorPoints(grid);
   for(const enemy of room.world.enemies) {
     if(!enemy.active)continue;
-    const sensed=potential.filter(p=>(distance(enemy,p)<8.5&&lineOfSight(grid,enemy,p))||(p.noiseUntil>now&&distance(enemy,p)<11));
-    sensed.sort((a,b)=>distance(enemy,a)-distance(enemy,b));
-    const sensedTarget=sensed[0];
-    if(sensedTarget){enemy.target={x:sensedTarget.x,z:sensedTarget.z};enemy.targetId=sensedTarget.id;enemy.memoryUntil=now+6000;}
-    const remembering=!!enemy.targetId&&now<enemy.memoryUntil&&potential.some(p=>p.id===enemy.targetId);
-    enemy.mode=sensedTarget||remembering?"hunt":"patrol";
-    if(!sensedTarget&&!remembering) {
-      enemy.targetId=null;
-      if(distance(enemy,enemy.target)<.35||enemy.lastPathAt===0){enemy.patrol=(enemy.patrol+randomMs(17,53))%floors.length;enemy.target=floors[enemy.patrol];}
+    if(enemy.motion==="windup") {
+      if(now>=enemy.motionUntil) {
+        if(!enemy.rushTarget||!potential.some(p=>p.id===enemy.cueTargetId))recoverEntity(enemy,now);
+        else {enemy.motion="rush";enemy.motionUntil=now+randomMs(1100,1500);enemy.memoryUntil=now+6000;}
+      }
+      // Transitions start at this tick, never replay a delayed windup as motion.
+      continue;
     }
-    enemy.lastPathAt=now;
-    const repaired=room.world.generators.filter(g=>g.active).length;
-    moveEnemy(room,enemy,enemy.target,enemy.mode==="hunt"?2.7+repaired*.05:1.25,elapsed);
+    if(enemy.motion==="recover") {
+      if(now>=enemy.motionUntil){enemy.motion=enemy.mode==="hunt"?"chase":"stalk";enemy.motionUntil=0;enemy.cueTargetId=null;}
+      continue;
+    }
+    if(enemy.motion==="rush") {
+      if(now>=enemy.motionUntil||!enemy.rushTarget){recoverEntity(enemy,now);continue;}
+      // Rush toward the advertised snapshot, rather than steering the charge
+      // into a retreating player. Routing and sampled wall collision stay active.
+      moveEnemy(room,enemy,enemy.rushTarget,4.2,elapsed,potential);
+    } else {
+      if(prepareAmbush(room,enemy,now))continue;
+      const sensed=potential.filter(p=>(distance(enemy,p)<8.5&&lineOfSight(grid,enemy,p))||(p.noiseUntil>now&&distance(enemy,p)<11));
+      sensed.sort((a,b)=>distance(enemy,a)-distance(enemy,b));
+      const sensedTarget=sensed[0];
+      if(sensedTarget){enemy.target={x:sensedTarget.x,z:sensedTarget.z};enemy.targetId=sensedTarget.id;enemy.memoryUntil=now+6000;}
+      const remembering=!!enemy.targetId&&now<enemy.memoryUntil&&potential.some(p=>p.id===enemy.targetId);
+      enemy.mode=sensedTarget||remembering?"hunt":"patrol";
+      enemy.motion=enemy.mode==="hunt"?"chase":"stalk";enemy.motionUntil=0;
+      if(!sensedTarget&&!remembering) {
+        enemy.targetId=null;
+        if(distance(enemy,enemy.target)<.35||enemy.lastPathAt===0){enemy.patrol=(enemy.patrol+randomMs(17,53))%floors.length;enemy.target=floors[enemy.patrol];}
+      }
+      enemy.lastPathAt=now;
+      const repaired=room.world.generators.filter(g=>g.active).length;
+      moveEnemy(room,enemy,enemy.target,enemy.mode==="hunt"?2.7+repaired*.05:1.25,elapsed,potential);
+    }
     const threatened=potential.filter(p=>distance(enemy,p)<2.4&&lineOfSight(grid,enemy,p)).sort((a,b)=>distance(enemy,a)-distance(enemy,b))[0];
     if(!threatened){enemy.attackAt=0;enemy.attackTargetId=null;continue;}
     if(enemy.attackTargetId!==threatened.id||!enemy.attackAt) {
@@ -386,8 +503,16 @@ export function advanceRoom(room:Room,now=Date.now()):void {
       announce(room,`${threatened.name}，它就在附近！转弯或冲刺，别停下！`,now);
     }
     if(now>=enemy.attackAt&&distance(enemy,threatened)<.65&&lineOfSight(grid,enemy,threatened)&&now>=threatened.lastHitUntil) {
-      threatened.hp=Math.max(0,threatened.hp-1);threatened.lastHitUntil=now+2200;threatened.scareUntil=now+750;threatened.scareId++;
-      enemy.attackAt=now+2200;
+      threatened.hp=Math.max(0,threatened.hp-1);threatened.lastHitUntil=now+2200;
+      // Contact damage and the full-screen scare are separate: a player gets
+      // at most one scare per director event, with a minimum twelve-second gap.
+      if(threatened.lastScareEventId!==room.director.eventId&&(threatened.scareId===0||now-threatened.lastScareAt>=12000)) {
+        threatened.scareUntil=now+750;threatened.scareId++;
+        threatened.lastScareAt=now;threatened.lastScareEventId=room.director.eventId;
+      }
+      // Every hit, including ordinary pursuit, leaves an actual escape window.
+      // A later tick must finish recovery before a fresh contact warning starts.
+      recoverEntity(enemy,now,1200,1600);
       if(threatened.hp===0){threatened.downed=true;threatened.noiseUntil=0;threatened.moveCredit=0;dropFuse(room,threatened);announce(room,`${threatened.name} 倒下了！靠近互动救援，掉落的保险丝还在地上。`,now);}
       else announce(room,`${threatened.name} 被抓到了。趁它停顿，冲到转角！`,now);
     }
@@ -544,7 +669,11 @@ export function applyAction(room:Room,token:unknown,request:GameRequest,now=Date
 export function publicRoom(room:Room,token:string,now=Date.now()):PublicRoom {
   const own=authenticate(room,token);
   return {code:room.code,phase:room.phase,hostId:room.hostId,ownId:own.id,serverNow:now,deadline:room.deadline,
-    players:room.players.map(({token:_token,lastSeen,lastInput:_lastInput,noiseUntil:_noiseUntil,moveCredit:_moveCredit,...p})=>({...p,stamina:Math.round(p.stamina),connected:now-lastSeen<15000})),
-    world:{...room.world,enemies:room.world.enemies.map(({patrol:_patrol,target:_target,lastPathAt:_lastPathAt,targetId:_targetId,memoryUntil:_memoryUntil,attackAt:_attackAt,attackTargetId:_attackTargetId,...enemy})=>enemy)},
+    players:room.players.map(({token:_token,lastSeen,lastInput:_lastInput,noiseUntil:_noiseUntil,moveCredit:_moveCredit,lastScareAt:_lastScareAt,lastScareEventId:_lastScareEventId,...p})=>({...p,stamina:Math.round(p.stamina),connected:now-lastSeen<15000})),
+    world:{...room.world,enemies:room.world.enemies.map(enemy=>{
+      initializeMotion(enemy,now);
+      const {id,x,z,yaw,mode,active,motion,motionUntil,cueId,cueTargetId}=enemy;
+      return {id,x,z,yaw,mode,active,motion,motionUntil,cueId,cueTargetId};
+    })},
     event:room.event,director:room.director,mission:room.mission,stats:{activated:room.world.generators.filter(g=>g.active).length,total:3,escaped:room.players.filter(p=>p.escaped).length,totalPlayers:room.players.length,remainingSeconds:room.phase==="lobby"?ROUND_MS/1000:Math.max(0,Math.ceil((room.deadline-now)/1000))}};
 }

@@ -9,3 +9,6 @@
 @media(orientation:portrait) and (max-width:760px){.mission-hud{width:min(350px,calc(100% - 40px));bottom:calc(330px + env(safe-area-inset-bottom))}.mission-hint{font-size:10px;line-height:1.6}.mission-progress{gap:11px;padding:8px 10px}.mission-progress b{font-size:10px}.mission-progress em{font-size:8px}.mission-status-line{font-size:8px}.repair-strip{padding:10px 12px}.repair-heading b{font-size:10px}.repair-sequence{margin:8px 0}.repair-switches>button{min-height:44px}.repair-switches b{font-size:15px}}
 
 .flashlight-button.on{color:#e4d390;background:#b8aa4b14}.connection-recovering{position:fixed;top:26%;left:50%;transform:translateX(-50%);z-index:80;padding:10px 16px;border:1px solid #c6ac6c66;border-radius:5px;background:#151910ed;color:#e1d1a0;font-size:12px;text-align:center;max-width:80vw}
+
+.mouse-look-prompt{display:none}
+@media(pointer:fine){.mouse-look-prompt{display:block;position:absolute;z-index:6;top:48%;left:50%;transform:translate(-50%,-50%);max-width:calc(100% - 40px);padding:12px 18px;border:1px solid #b7c39a66;border-radius:6px;background:#11190fdd;color:#dce5c5;font-size:12px;line-height:1.5;cursor:pointer;box-shadow:0 8px 32px #0008}}

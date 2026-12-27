@@ -1,10 +1,12 @@
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 /** Original Three.js scene with locally generated textures and a Canvas fallback. */
 export type CameraPlayer = { x: number; z: number; yaw: number; pitch?:number; flashlight?:boolean; reduceScares?:boolean };
 type Point = { x: number; z: number };
 type SpritePlayer = Point & { id: string; name: string; color?: string | number; alive?: boolean; status?: string; downed?: boolean; escaped?: boolean; scareUntil?:number; scareId?:number };
 type Machine = Point & { id?: string; active?: boolean; powered?: boolean; progress?: number; repaired?: boolean; fuseInserted?:boolean; sequence?:number[] };
-type RenderEnemy = Point & { id?:string; active?:boolean; mode?:"dormant"|"patrol"|"hunt"; yaw?:number };
+type CreatureMotion = "stalk"|"windup"|"rush"|"chase"|"recover";
+type RenderEnemy = Point & { id?:string; active?:boolean; mode?:"dormant"|"patrol"|"hunt"; yaw?:number; motion?:CreatureMotion;motionUntil?:number;cueId?:number;cueTargetId?:string|null };
 type Fuse = Point & {id:string;takenBy:string|null;used:boolean};
 type Keycard = Point & {collected:boolean;available:boolean};
 type Director = {stage:"quiet"|"warning"|"blackout"|"hunt"|"recovery";eventId:number;eventKind:"power"|"whispers"|"stalker";stageUntil:number;intensity:number};
@@ -141,19 +143,35 @@ function exitIsOpen(room:RenderRoom,generators:Machine[],exit?:Point&{open?:bool
   return Boolean(room.exitOpen||exit?.open||exit?.unlocked||(power&&(!keyRequired||room.world?.keycard?.collected)));
 }
 function creatureFace():HTMLCanvasElement{
-  const c=makeCanvas(192,288),x=c.getContext('2d')!;
-  const skin=x.createLinearGradient(30,20,155,250);skin.addColorStop(0,'#8d9183');skin.addColorStop(.35,'#c3c5ac');skin.addColorStop(.7,'#a4aa96');skin.addColorStop(1,'#525d53');
-  x.fillStyle=skin;x.beginPath();x.moveTo(56,22);x.bezierCurveTo(86,3,139,17,152,58);x.bezierCurveTo(176,129,139,237,105,272);x.bezierCurveTo(64,258,30,190,31,107);x.bezierCurveTo(26,65,35,40,56,22);x.fill();
-  const shadow=x.createRadialGradient(91,129,15,91,129,110);shadow.addColorStop(0,'rgba(0,0,0,0)');shadow.addColorStop(1,'rgba(15,24,19,.55)');x.fillStyle=shadow;x.fill();
-  x.fillStyle='#101714';x.beginPath();x.ellipse(63,102,22,15,-.32,0,Math.PI*2);x.ellipse(128,93,17,20,.32,0,Math.PI*2);x.fill();
-  x.fillStyle='#d0d2ba';x.fillRect(66,104,3,3);x.fillRect(127,97,2,3);
-  x.fillStyle='#18211b';x.beginPath();x.moveTo(97,111);x.lineTo(86,150);x.lineTo(106,146);x.closePath();x.fill();
-  x.fillStyle='#151a15';x.beginPath();x.moveTo(86,160);x.bezierCurveTo(117,148,130,178,114,225);x.bezierCurveTo(106,252,85,242,78,218);x.bezierCurveTo(68,193,73,173,86,160);x.fill();
-  x.strokeStyle='#66594d';x.lineWidth=3;x.beginPath();x.moveTo(80,161);x.bezierCurveTo(63,190,72,236,94,247);x.stroke();
-  x.fillStyle='#aaa991';for(let i=0;i<5;i++){x.beginPath();x.moveTo(79+i*7,168-i%2*3);x.lineTo(85+i*7,167);x.lineTo(83+i*7,180+i%2*4);x.closePath();x.fill();}
-  x.strokeStyle='#3a4439';x.lineWidth=1.3;for(const points of [[[67,25],[78,57],[65,79],[73,88]],[[137,45],[118,66],[126,78]],[[43,118],[57,135],[51,155],[64,174]],[[145,135],[126,150],[137,177],[119,190]],[[98,243],[109,254],[105,270]]]){x.beginPath();points.forEach(([px,py],i)=>i?x.lineTo(px,py):x.moveTo(px,py));x.stroke();}
-  x.strokeStyle='#60362e';x.globalAlpha=.55;x.lineWidth=2;x.beginPath();x.moveTo(53,118);x.lineTo(58,146);x.lineTo(63,166);x.moveTo(123,201);x.lineTo(132,213);x.lineTo(127,232);x.stroke();x.globalAlpha=1;
-  return c;
+  const c=makeCanvas(256,384),x=c.getContext('2d')!;
+  // Original, asymmetrical parchment face: no photographic assets.
+  x.beginPath();x.moveTo(78,18);x.bezierCurveTo(122,-3,201,28,204,99);x.bezierCurveTo(206,144,188,178,183,226);x.bezierCurveTo(179,297,150,363,122,378);x.bezierCurveTo(79,366,55,299,48,223);x.bezierCurveTo(41,166,32,103,48,60);x.bezierCurveTo(56,39,63,25,78,18);x.closePath();
+  const skin=x.createLinearGradient(35,80,208,208);skin.addColorStop(0,'#3b4840');skin.addColorStop(.25,'#8f9d84');skin.addColorStop(.47,'#a5b198');skin.addColorStop(.70,'#74816c');skin.addColorStop(1,'#303e36');x.fillStyle=skin;x.fill();x.save();x.clip();
+  for(let i=0;i<55;i++){const px=seededNoise(i,72)*256,py=seededNoise(i,81)*384,r=8+seededNoise(i,3)*24;const patch=x.createRadialGradient(px,py,0,px,py,r);patch.addColorStop(0,i%3?'rgba(29,48,36,.27)':'rgba(91,63,47,.22)');patch.addColorStop(1,'rgba(30,42,32,0)');x.fillStyle=patch;x.fillRect(px-r,py-r,r*2,r*2);}
+  for(let i=0;i<5500;i++){const px=seededNoise(i,32)*256,py=seededNoise(i,63)*384;x.fillStyle=i%3?'rgba(20,38,28,.055)':'rgba(234,236,201,.065)';x.fillRect(px,py,1,1+seededNoise(i,91)*2);}
+  // Sunken temples and uneven cheek bones create depth before the geometry does.
+  for(const[px,py,rx,ry]of [[77,121,47,42],[174,105,39,48],[62,212,29,68],[177,224,28,78]]){x.save();x.translate(px,py);x.scale(rx,ry);const shadow=x.createRadialGradient(0,0,.12,0,0,1);shadow.addColorStop(0,'rgba(8,18,14,.81)');shadow.addColorStop(.47,'rgba(20,32,24,.57)');shadow.addColorStop(1,'rgba(31,44,33,0)');x.fillStyle=shadow;x.fillRect(-1,-1,2,2);x.restore();}
+  x.strokeStyle='rgba(218,225,190,.38)';x.lineWidth=3;x.beginPath();x.moveTo(47,104);x.quadraticCurveTo(74,76,110,95);x.moveTo(148,84);x.quadraticCurveTo(179,67,196,92);x.moveTo(48,184);x.quadraticCurveTo(70,190,87,210);x.moveTo(178,172);x.lineTo(154,205);x.stroke();
+  x.fillStyle='#040a08';x.beginPath();x.moveTo(52,123);x.lineTo(71,112);x.lineTo(102,118);x.lineTo(96,130);x.lineTo(73,136);x.closePath();x.moveTo(153,103);x.lineTo(175,89);x.lineTo(189,99);x.lineTo(182,119);x.lineTo(163,121);x.closePath();x.fill();
+  x.fillStyle='#a5b5a0';x.globalAlpha=.72;x.beginPath();x.ellipse(84,125,2.0,2.7,0,0,Math.PI*2);x.ellipse(172,111,1.5,2.0,0,0,Math.PI*2);x.fill();x.globalAlpha=1;
+  x.fillStyle='#394639';x.beginPath();x.moveTo(130,119);x.lineTo(107,191);x.lineTo(137,179);x.lineTo(145,162);x.closePath();x.fill();x.strokeStyle='#b8c1a6';x.lineWidth=2;x.beginPath();x.moveTo(127,128);x.lineTo(116,172);x.stroke();
+  // A crooked vertical tear: its edges and cavity are intentionally not an oval.
+  x.fillStyle='#34382c';x.beginPath();x.moveTo(110,188);x.lineTo(135,193);x.lineTo(156,218);x.lineTo(145,251);x.lineTo(159,286);x.lineTo(139,324);x.lineTo(123,349);x.lineTo(114,322);x.lineTo(102,308);x.lineTo(103,272);x.lineTo(89,246);x.lineTo(101,215);x.closePath();x.fill();
+  x.fillStyle='#030907';x.beginPath();x.moveTo(113,201);x.lineTo(129,202);x.lineTo(143,221);x.lineTo(133,252);x.lineTo(146,285);x.lineTo(132,318);x.lineTo(124,334);x.lineTo(123,312);x.lineTo(114,301);x.lineTo(115,268);x.lineTo(100,246);x.lineTo(110,220);x.closePath();x.fill();
+  x.strokeStyle='#68755e';x.lineWidth=2;x.beginPath();x.moveTo(106,193);x.lineTo(95,216);x.lineTo(85,245);x.lineTo(99,277);x.lineTo(98,309);x.moveTo(158,216);x.lineTo(148,252);x.lineTo(163,285);x.lineTo(145,321);x.stroke();
+  x.fillStyle='#8b977c';for(const[px,py,w,h]of [[109,203,6,12],[120,202,5,15],[132,216,5,10],[124,314,4,8]]){x.beginPath();x.moveTo(px,py);x.lineTo(px+w,py+2);x.lineTo(px+w-2,py+h);x.lineTo(px+2,py+h-3);x.closePath();x.fill();}
+  x.strokeStyle='#273529';x.lineWidth=1.8;for(const points of [[[75,26],[87,57],[75,80],[92,93]],[[162,29],[157,55],[174,70]],[[38,134],[58,152],[51,171],[70,190]],[[190,145],[176,163],[181,188],[161,198]],[[74,236],[61,264],[77,290]],[[158,302],[169,327],[150,346]],[[118,357],[126,371]]]){x.beginPath();points.forEach(([px,py],i)=>i?x.lineTo(px,py):x.moveTo(px,py));x.stroke();}
+  x.strokeStyle='rgba(84,45,34,.68)';x.lineWidth=2;x.beginPath();x.moveTo(62,142);x.lineTo(65,165);x.lineTo(72,184);x.moveTo(166,265);x.lineTo(171,282);x.lineTo(159,306);x.stroke();x.restore();return c;
+}
+function creatureCloth():THREE.CanvasTexture{
+  const c=makeCanvas(256,256),x=c.getContext('2d')!;x.fillStyle='#596255';x.fillRect(0,0,256,256);
+  for(let y=0;y<256;y+=2)for(let xx=0;xx<256;xx+=2){const n=seededNoise(xx,y);x.fillStyle=`rgba(${n>.5?'120,135,112':'7,18,14'},${.08+n*.19})`;x.fillRect(xx,y,2,2);}
+  for(let i=0;i<35;i++){const xx=seededNoise(i,32)*256,yy=seededNoise(i,62)*256;x.strokeStyle=i%4?'rgba(13,27,21,.6)':'rgba(141,152,124,.18)';x.lineWidth=1+i%3;x.beginPath();x.moveTo(xx,yy);x.bezierCurveTo(xx-8,yy+13,xx+5,yy+27,xx-4,yy+39);x.stroke();}
+  const t=new THREE.CanvasTexture(c);t.wrapS=t.wrapT=THREE.RepeatWrapping;t.colorSpace=THREE.SRGBColorSpace;return t;
+}
+function clearSight(grid:string[],from:Point,to:Point):boolean{
+  const steps=Math.max(1,Math.ceil(Math.hypot(to.x-from.x,to.z-from.z)*10));
+  for(let i=1;i<steps;i++){const cell=grid[Math.floor(from.z+(to.z-from.z)*i/steps)]?.[Math.floor(from.x+(to.x-from.x)*i/steps)];if(cell===undefined||cell==='#'||cell==='1')return false;}return true;
 }
 function taskSprite(kind:'fuse'|'keycard'):HTMLCanvasElement{
   const c=makeCanvas(80,100),x=c.getContext('2d')!;x.fillStyle='rgba(0,0,0,.35)';x.beginPath();x.ellipse(40,91,25,6,0,0,Math.PI*2);x.fill();
@@ -162,29 +180,18 @@ function taskSprite(kind:'fuse'|'keycard'):HTMLCanvasElement{
   x.strokeStyle=kind==='fuse'?'#76d5d5':'#e2ca74';x.lineWidth=2;x.beginPath();x.moveTo(30,8);x.lineTo(40,18);x.lineTo(50,8);x.stroke();return c;
 }
 
-function shadowEntity(): HTMLCanvasElement {
-  const canvas = makeCanvas(130, 220);
-  const context = canvas.getContext('2d')!;
-  const aura = context.createRadialGradient(65, 105, 10, 65, 105, 85);
-  aura.addColorStop(0, 'rgba(0,0,0,.6)'); aura.addColorStop(1, 'rgba(0,0,0,0)');
-  context.fillStyle = aura; context.fillRect(0, 0, 130, 220);
-  context.lineCap = 'round'; context.strokeStyle = '#030506';
-  context.lineWidth = 10;
-  context.beginPath(); context.moveTo(57, 133); context.lineTo(44, 207); context.moveTo(74, 133); context.lineTo(88, 209); context.stroke();
-  context.lineWidth = 8;
-  context.beginPath(); context.moveTo(47, 70); context.lineTo(29, 113); context.lineTo(20, 161); context.moveTo(81, 70); context.lineTo(103, 112); context.lineTo(114, 164); context.stroke();
-  context.lineWidth = 2;
-  for (let i = 0; i < 4; i++) {
-    context.beginPath(); context.moveTo(20, 155); context.lineTo(13 + i * 4, 179 - i * 2); context.moveTo(114, 159); context.lineTo(106 + i * 4, 180 - i * 2); context.stroke();
-  }
-  context.fillStyle = '#030506';
-  context.beginPath(); context.moveTo(47, 63); context.bezierCurveTo(28, 91, 51, 115, 51, 143); context.lineTo(78, 143); context.bezierCurveTo(75, 108, 97, 87, 82, 64); context.closePath(); context.fill();
-  context.beginPath(); context.ellipse(65, 42, 20, 28, .05, 0, Math.PI * 2); context.fill();
-  context.shadowColor = '#e2e8c6'; context.shadowBlur = 10; context.fillStyle = '#ecf0c9';
-  context.fillRect(53, 39, 7, 3); context.fillRect(69, 39, 7, 3);
-  context.shadowBlur = 0; context.strokeStyle = '#6a6751'; context.lineWidth = 1;
-  context.beginPath(); context.moveTo(57, 54); context.quadraticCurveTo(66, 58, 74, 52); context.stroke();
-  context.drawImage(creatureFace(),46,13,40,64);
+function shadowEntity(pose:'stalk'|'windup'|'rush'='stalk'):HTMLCanvasElement{
+  const canvas=makeCanvas(180,320),x=canvas.getContext('2d')!,crouch=pose==='windup'?38:pose==='rush'?20:0;
+  const wet=x.createLinearGradient(40,110,139,225);wet.addColorStop(0,'#26352b');wet.addColorStop(.45,'#52604e');wet.addColorStop(.6,'#3c4c3b');wet.addColorStop(1,'#1c2c22');
+  x.lineCap='round';x.strokeStyle='#344833';x.lineWidth=17;
+  x.beginPath();x.moveTo(80,202);x.lineTo(pose==='rush'?55:69,254);x.lineTo(pose==='rush'?33:61,306);x.moveTo(104,200);x.lineTo(pose==='rush'?125:113,249);x.lineTo(pose==='rush'?146:119,307);x.stroke();
+  x.fillStyle=wet;x.beginPath();x.moveTo(62,102+crouch);x.bezierCurveTo(70,91+crouch,113,106+crouch,124,119+crouch);x.lineTo(107,209);x.lineTo(89,222);x.lineTo(82,210);x.lineTo(74,229);x.lineTo(64,197);x.closePath();x.fill();
+  x.strokeStyle='#52604b';x.lineWidth=1.5;for(let i=0;i<4;i++){x.beginPath();x.moveTo(83,127+crouch+i*10);x.quadraticCurveTo(67,126+crouch+i*10,66,134+crouch+i*10);x.moveTo(86,127+crouch+i*10);x.quadraticCurveTo(110,130+crouch+i*10,115,140+crouch+i*10);x.stroke();}
+  const handL=pose==='rush'?[17,173]:pose==='windup'?[25,267]:[20,285],handR=pose==='rush'?[163,153]:[150,235];
+  x.strokeStyle=wet;x.lineWidth=14;x.beginPath();x.moveTo(63,112+crouch);x.lineTo(34,182+crouch*.4);x.lineTo(handL[0],handL[1]);x.moveTo(120,122+crouch);x.lineTo(142,173+crouch*.3);x.lineTo(handR[0],handR[1]);x.stroke();
+  x.strokeStyle='#617258';x.lineWidth=4;for(let i=0;i<4;i++){x.beginPath();x.moveTo(handL[0]+i*4,handL[1]);x.lineTo(handL[0]-8+i*6,Math.min(312,handL[1]+22+i*3));x.lineTo(handL[0]-5+i*6,Math.min(316,handL[1]+31+i*3));x.moveTo(handR[0]+i*3,handR[1]);x.lineTo(handR[0]+6+i*4,handR[1]+23-i*3);x.stroke();}
+  x.strokeStyle='#707c67';x.lineWidth=9;x.beginPath();x.moveTo(87,112+crouch);x.lineTo(103,90+crouch);x.lineTo(96,73+crouch);x.stroke();
+  x.save();x.translate(97,64+crouch);x.rotate(pose==='windup'?-.46:pose==='rush'?-.16:-.31);x.drawImage(creatureFace(),-29,-50,58,99);x.restore();
   return canvas;
 }
 
@@ -240,7 +247,7 @@ function worldData(room: RenderRoom): {grid: string[]; generators: Machine[]; ex
 function createRaycasterFallback(canvas: HTMLCanvasElement) {
   const context = canvas.getContext('2d', { alpha: false })!;
   const wall = wallpaper();
-  const entity = shadowEntity();
+  const entity = shadowEntity(),windupEntity=shadowEntity("windup"),rushEntity=shadowEntity("rush");
   const machines = [generator(false), generator(false,true), generator(true)];
   const fuseImage=taskSprite("fuse"),keyImage=taskSprite("keycard"),scareImage=creatureFace();
   let lightLevel=1,calmLight=1,lastScare=-1,scareAt=-10000;
@@ -400,8 +407,10 @@ function createRaycasterFallback(canvas: HTMLCanvasElement) {
     for (let enemyIndex=0;enemyIndex<enemies.length;enemyIndex++) {
       const enemy = enemies[enemyIndex];
       if (enemy.active === false || enemy.mode === "dormant") continue;
-      nearestEnemy = Math.min(nearestEnemy, Math.hypot(enemy.x-player.x,enemy.z-player.z));
-      sprites.push({...smoothPosition(`enemy-${enemyIndex}`,enemy),image:entity,height:1.65,width:.78,enemy:true});
+      const ex=enemy.x-player.x,ez=enemy.z-player.z,front=ex*directionX+ez*directionZ;
+      if(front>.1&&Math.abs(-ex*directionZ+ez*directionX)<front*.8&&clearSight(grid,player,enemy))nearestEnemy = Math.min(nearestEnemy, Math.hypot(ex,ez));
+      const motion=enemy.motion??(enemy.mode==='hunt'?'chase':'stalk');
+      sprites.push({...smoothPosition(`enemy-${enemyIndex}`,enemy),image:motion==='windup'?windupEntity:motion==='rush'?rushEntity:entity,height:motion==='windup'?1.40:motion==='rush'?1.57:1.78,width:motion==='rush'?.99:.92,enemy:true});
     }
     sprites.sort((a,b) => Math.hypot(b.x-player.x,b.z-player.z) - Math.hypot(a.x-player.x,a.z-player.z));
     for (const sprite of sprites) {
@@ -436,7 +445,7 @@ function createRaycasterFallback(canvas: HTMLCanvasElement) {
     // The handheld torch stays in camera space without changing player motion.
     context.save();context.translate(width*.76,height*.98+(moving&&!reducedMotion.matches?Math.sin(time*.01)*2:0));context.rotate(-.27);context.fillStyle='#161e1a';context.beginPath();context.roundRect(-12,-64,25,94,8);context.fill();context.fillStyle='#3a443b';context.beginPath();context.ellipse(0,-65,22,12,0,0,Math.PI*2);context.fill();context.fillStyle=torch?'#b4b59a':'#272f29';context.beginPath();context.ellipse(0,-68,16,7,0,0,Math.PI*2);context.fill();context.strokeStyle='#73755e';context.lineWidth=2;context.beginPath();context.moveTo(-10,-23);context.lineTo(10,-23);context.stroke();context.restore();
     context.fillStyle = vignette; context.fillRect(0,0,width,height);
-    if (nearestEnemy < 3.7) {
+    if (nearestEnemy < 3.7 && !player.reduceScares) {
       const danger = (1-nearestEnemy/3.7)*(reducedMotion.matches ? .08 : .08+.02*Math.sin(time*.004));
       context.fillStyle = `rgba(105,20,8,${Math.max(0,danger)})`; context.fillRect(0,0,width,height);
     }
@@ -464,6 +473,8 @@ function createRaycasterFallback(canvas: HTMLCanvasElement) {
 const WORLD_SCALE = 2;
 const WALL_HEIGHT = 2.72;
 type WebSprite = {group:THREE.Group; x:number; z:number; name?:string; downed?:boolean};
+type CreatureRig={spine:THREE.Group;head:THREE.Group;jaw:THREE.Group;arms:THREE.Group[];legs:THREE.Group[]};
+type CreatureSprite=WebSprite&{yaw:number;stride:number;rig:CreatureRig};
 
 function richTexture(kind:'wall'|'carpet'|'ceiling'): THREE.CanvasTexture {
   const width=512,height=kind==='wall'?768:512;
@@ -572,7 +583,7 @@ export function createRenderer(canvas:HTMLCanvasElement){
   const capsule=track(new THREE.CapsuleGeometry(.1,.3,4,10));
   const contactPlane=track(new THREE.PlaneGeometry(1,1));
   const playerMeshes=new Map<string,WebSprite>();
-  const monsterMeshes=new Map<string,WebSprite>();
+  const monsterMeshes=new Map<string,CreatureSprite>();
   const generators=new Map<string,{group:THREE.Group;led:THREE.MeshStandardMaterial;screen:THREE.MeshStandardMaterial;spin:THREE.Group;steps:THREE.MeshStandardMaterial[]}>();
   const taskMeshes=new Map<string,{group:THREE.Group;glow:THREE.MeshStandardMaterial}>();
   let lightLevel=1,calmLight=1,lastScare=-1,scareAt=-10000;
@@ -581,7 +592,7 @@ export function createRenderer(canvas:HTMLCanvasElement){
   let exitDoor:THREE.Group|null=null;
   let lastGrid='',lastFrame=0,disposed=false;
   let lampPositions:THREE.Vector3[]=[];
-  let aspect=1;
+  let aspect=1,baseFov=76,pressure=0;
   const matrix=new THREE.Matrix4();
   const color=new THREE.Color();
 
@@ -704,31 +715,55 @@ export function createRenderer(canvas:HTMLCanvasElement){
     return {group,x:p.x,z:p.z,name:p.name};
   }
   const faceTexture=new THREE.CanvasTexture(creatureFace());faceTexture.colorSpace=THREE.SRGBColorSpace;textures.push(faceTexture);
-  function createMonster(p:Point):WebSprite{
-    const group=new THREE.Group();actors.add(group);
-    const skin=newMaterial({color:'#181e1a',roughness:1});
-    const bone=newMaterial({color:'#707867',roughness:1});
-    const faceMaterial=newMaterial({map:faceTexture,transparent:true,color:'#c8cbb9',emissiveMap:faceTexture,emissive:'#7a806b',emissiveIntensity:.12,roughness:1,side:THREE.DoubleSide});
-    const torso=new THREE.Group();group.add(torso);torso.position.y=1.36;torso.userData.spine=true;
-    const torsoGeometry=track(new THREE.CylinderGeometry(.15,.105,.93,7));const ribcage=mesh(torso,torsoGeometry,skin,0,0,0,1,1,.7);ribcage.rotation.z=-.09;
-    for(let i=0;i<5;i++){const rib=mesh(torso,box,bone,0,.22-i*.10,.102,.23-i*.014,.012,.018);rib.rotation.z=-.12;}
-    pipe(torso,new THREE.Vector3(0,.4,0),new THREE.Vector3(.055,.66,.025),.048,skin);
-    const head=new THREE.Group();torso.add(head);head.position.set(.045,.88,.04);head.rotation.z=-.23;head.userData.head=true;
-    mesh(head,sphere,skin,0,0,0,.16,.26,.14);
-    mesh(head,contactPlane,faceMaterial,0,-.015,.145,.30,.49,1);
-    for(const side of [-1,1]){
-      const leg=new THREE.Group();group.add(leg);leg.position.set(side*.10,.91,0);leg.userData.creatureLeg=side;
-      pipe(leg,new THREE.Vector3(0,0,0),new THREE.Vector3(side*.085,-.47,-.055),.042,skin);
-      pipe(leg,new THREE.Vector3(side*.085,-.47,-.055),new THREE.Vector3(side*.13,-.86,.10),.029,skin);
-      mesh(leg,sphere,bone,side*.085,-.47,-.055,.052,.06,.044);
-      mesh(leg,box,skin,side*.13,-.87,.15,.085,.055,.28);
-      const arm=new THREE.Group();torso.add(arm);arm.position.set(side*.17,.36,0);arm.rotation.z=side*.08;arm.userData.creatureArm=side;
-      pipe(arm,new THREE.Vector3(0,0,0),new THREE.Vector3(side*.14,-.49,.02),.036,skin);
-      pipe(arm,new THREE.Vector3(side*.14,-.49,.02),new THREE.Vector3(side*.24,-1.05,.12),.024,skin);
-      mesh(arm,sphere,bone,side*.14,-.49,.02,.044,.048,.037);
-      for(let f=0;f<4;f++)pipe(arm,new THREE.Vector3(side*.24,-1.04,.09+f*.028),new THREE.Vector3(side*(.24+f*.024),-1.25+f*.023,.16+f*.022),.008,skin);
+  const clothTexture=creatureCloth();textures.push(clothTexture);
+  const creatureSkin=newMaterial({map:clothTexture,bumpMap:clothTexture,bumpScale:.028,color:'#c6ceba',roughness:.57,metalness:.03,emissive:'#405043',emissiveIntensity:.13});
+  const creatureBone=newMaterial({color:'#515c4d',roughness:.78,emissive:'#29382b',emissiveIntensity:.06});
+  const creatureVoid=newMaterial({color:'#020806',roughness:.37});
+  const creatureFaceMaterial=newMaterial({map:faceTexture,transparent:true,alphaTest:.06,color:'#aeb69f',emissiveMap:faceTexture,emissive:'#434c3c',emissiveIntensity:.045,roughness:.78,side:THREE.FrontSide});
+  const eyeGlimmer=new THREE.MeshBasicMaterial({color:'#9fb09a',toneMapped:false});materials.push(eyeGlimmer);
+  // Geometry is assembled once for each cached creature, then only group transforms animate.
+  function part(base:THREE.BufferGeometry,at:number[],size:number[],rotation:number[]=[0,0,0]):THREE.BufferGeometry{
+    const g=base.clone();g.scale(size[0],size[1],size[2]);g.applyMatrix4(new THREE.Matrix4().makeRotationFromEuler(new THREE.Euler(rotation[0],rotation[1],rotation[2])));g.translate(at[0],at[1],at[2]);return g;
+  }
+  function limb(from:number[],to:number[],radius:number):THREE.BufferGeometry{
+    const a=new THREE.Vector3(...from),b=new THREE.Vector3(...to),delta=b.clone().sub(a),middle=a.clone().add(b).multiplyScalar(.5);
+    const g=cylinder.clone();g.scale(radius,delta.length(),radius);g.applyQuaternion(new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0,1,0),delta.normalize()));g.translate(middle.x,middle.y,middle.z);return g;
+  }
+  function combined(parent:THREE.Object3D,parts:THREE.BufferGeometry[],material:THREE.Material):THREE.Mesh{
+    const merged=mergeGeometries(parts,false);parts.forEach(g=>g.dispose());if(!merged)throw new Error('Creature geometry could not be assembled.');return mesh(parent,track(merged),material,0,0,0,1,1,1);
+  }
+  function createMonster(p:RenderEnemy):CreatureSprite{
+    const group=new THREE.Group();actors.add(group);const yaw=Math.PI/2-(p.yaw??0);group.rotation.y=yaw;
+    const spine=new THREE.Group();group.add(spine);spine.position.y=1.28;
+    const bodyParts=[part(sphere,[0,.02,-.035],[.245,.47,.165],[0,0,-.10]),part(sphere,[-.14,.39,-.035],[.17,.15,.145],[0,0,.17]),part(sphere,[.18,.30,-.04],[.155,.13,.13],[0,0,-.21]),part(sphere,[-.02,-.29,-.025],[.16,.20,.13],[0,0,.13]),limb([0,-.39,-.01],[.02,.46,-.025],.065)];
+    for(let i=0;i<5;i++){const strip=new THREE.Shape();const xx=-.215+i*.09;strip.moveTo(xx,-.16);strip.lineTo(xx+.07,-.19);strip.lineTo(xx+.06,-.64-(i%2)*.08);strip.lineTo(xx+.025,-.53);strip.lineTo(xx,-.70+(i%3)*.08);strip.closePath();const rag=new THREE.ShapeGeometry(strip);rag.translate(0,0,.125);bodyParts.push(rag);}
+    combined(spine,bodyParts,creatureSkin);
+    const ribs:THREE.BufferGeometry[]=[];
+    for(let i=0;i<4;i++){const y=.27-i*.14,w=.225-i*.016;for(const side of[-1,1]){const skew=side*(i%2?.028:-.014);ribs.push(limb([side*.025,y+skew,.163],[side*w*.65,y-.027,.157],.007));ribs.push(limb([side*w*.65,y-.027,.157],[side*w,y-.08-skew,.065],.006));}}
+    ribs.push(limb([.015,-.29,.164],[.008,.37,.168],.008));
+    ribs.push(limb([.005,.41,-.015],[.077,.64,.007],.044));ribs.push(limb([.077,.64,.007],[.033,.79,.055],.037));
+    for(let i=0;i<4;i++)ribs.push(part(sphere,[.035+i*.009,.48+i*.07,.013],[.046,.02,.042],[0,0,-.2]));
+    combined(spine,ribs,creatureBone);
+    const head=new THREE.Group();spine.add(head);head.position.set(.035,.99,.055);head.rotation.z=-.34;
+    mesh(head,sphere,creatureSkin,-.006,.005,-.018,.183,.34,.16).rotation.z=.08;
+    const mask=track(new THREE.PlaneGeometry(.36,.64,12,18));const pos=mask.getAttribute('position');
+    for(let i=0;i<pos.count;i++){const x=pos.getX(i),y=pos.getY(i),nx=x/.18;const cheek=.035*(1-nx*nx);const hollow=.025*Math.exp(-Math.pow((y+.13)/.13,2))*Math.exp(-Math.pow(x/.08,2));pos.setZ(i,.14+cheek-hollow);pos.setX(i,x+Math.sin((y+.33)*6)*.012);}mask.computeVertexNormals();
+    mesh(head,mask,creatureFaceMaterial,0,0,0,1,1,1);
+    combined(head,[part(sphere,[-.067,.117,.159],[.035,.011,.015],[0,0,-.21]),part(sphere,[.065,.142,.157],[.023,.017,.015],[0,0,.29])],creatureVoid);
+    combined(head,[part(sphere,[-.059,.118,.176],[.0025,.0023,.002]),part(sphere,[.064,.144,.176],[.0021,.0024,.002])],eyeGlimmer);
+    const jaw=new THREE.Group();head.add(jaw);jaw.position.set(.008,-.11,.12);
+    combined(jaw,[limb([-.066,.01,0],[-.058,-.13,.018],.012),limb([-.058,-.13,.018],[-.008,-.21,.008],.014),limb([-.008,-.21,.008],[.045,-.14,.01],.013),limb([.045,-.14,.01],[.064,.018,-.005],.010)],creatureBone);
+    const arms:THREE.Group[]=[],legs:THREE.Group[]=[];
+    for(const side of[-1,1]){
+      const leg=new THREE.Group();group.add(leg);leg.position.set(side*.115,.91,0);legs.push(leg);
+      combined(leg,[limb([0,0,0],[side*.072,-.43,-.09],.060),limb([side*.072,-.43,-.09],[side*.12,-.85,.08],.037),part(sphere,[side*.072,-.43,-.09],[.066,.087,.058]),part(box,[side*.12,-.87,.17],[.125,.075,.32],[0,side*.16,0])],creatureSkin);
+      const arm=new THREE.Group();spine.add(arm);arm.position.set(side*.255,side<0?.40:.33,-.008);arms.push(arm);
+      const long=side<0,elbow=[side*.14,long?-.57:-.47,.03],wrist=[side*.24,long?-1.25:-1.02,.12];
+      const pieces=[limb([0,0,0],elbow,long?.061:.053),part(sphere,[side*.066,long?-.27:-.23,.01],[.080,long?.30:.25,.066],[0,0,side*.20]),limb(elbow,wrist,long?.040:.034),part(sphere,[side*.20,long?-.85:-.72,.075],[.060,long?.25:.20,.049],[0,0,side*.12]),part(sphere,elbow,[.068,.078,.059]),part(sphere,wrist,[.062,.082,.047])];
+      for(let finger=0;finger<4;finger++){const start=[wrist[0]+side*(finger-1.5)*.024,wrist[1]-.03,wrist[2]+(finger-1.5)*.021];const mid=[start[0]+side*(.035+finger*.008),start[1]-(long?.22:.16)+Math.abs(finger-1.3)*.025,start[2]+.06];const tip=[mid[0]-side*.025,mid[1]-.055,mid[2]+.045];pieces.push(limb(start,mid,.011),limb(mid,tip,.007));}
+      combined(arm,pieces,creatureSkin);
     }
-    contact(group,.85,.7);return {group,x:p.x,z:p.z};
+    contact(group,.92,.76);return{group,x:p.x,z:p.z,yaw,stride:0,rig:{spine,head,jaw,arms,legs}};
   }
   function createPickup(id:string,point:Point,kind:'fuse'|'keycard'){
     const group=new THREE.Group();world.add(group);group.position.set(point.x*WORLD_SCALE,.08,point.z*WORLD_SCALE);
@@ -766,13 +801,18 @@ export function createRenderer(canvas:HTMLCanvasElement){
   torch.traverse(o=>{if(o instanceof THREE.Mesh){o.castShadow=false;o.receiveShadow=false;}});
   const scareMaterial=new THREE.MeshBasicMaterial({map:faceTexture,transparent:true,opacity:0,depthTest:false,depthWrite:false,toneMapped:false,color:'#b8bba8'});materials.push(scareMaterial);
   const scareFace=new THREE.Mesh(contactPlane,scareMaterial);scareFace.position.set(0,.015,-.68);scareFace.scale.set(.60,.90,1);scareFace.renderOrder=1000;scareFace.visible=false;camera.add(scareFace);
+  const pressureCanvas=makeCanvas(128,128),pressureContext=pressureCanvas.getContext('2d')!;
+  const edge=pressureContext.createRadialGradient(64,62,27,64,62,83);edge.addColorStop(0,'rgba(0,0,0,0)');edge.addColorStop(.45,'rgba(0,3,2,.12)');edge.addColorStop(1,'rgba(0,3,2,.72)');pressureContext.fillStyle=edge;pressureContext.fillRect(0,0,128,128);
+  const pressureTexture=new THREE.CanvasTexture(pressureCanvas);textures.push(pressureTexture);
+  const pressureMaterial=new THREE.MeshBasicMaterial({map:pressureTexture,transparent:true,opacity:0,depthTest:false,depthWrite:false,toneMapped:false});materials.push(pressureMaterial);
+  const pressureVeil=new THREE.Mesh(contactPlane,pressureMaterial);pressureVeil.position.z=-.30;pressureVeil.renderOrder=900;pressureVeil.visible=false;camera.add(pressureVeil);
   function resize(){
     if(disposed)return;const bounds=canvas.getBoundingClientRect();const width=Math.max(1,bounds.width||window.innerWidth),height=Math.max(1,bounds.height||window.innerHeight);
     const mobile=window.matchMedia('(pointer: coarse)').matches;
     const shadowSize=mobile?512:1024;
     if(flashlight.shadow.mapSize.x!==shadowSize){flashlight.shadow.mapSize.set(shadowSize,shadowSize);flashlight.shadow.map?.dispose();flashlight.shadow.map=null;}
     renderer.setPixelRatio(Math.min(window.devicePixelRatio||1,mobile?1.5:2));renderer.setSize(width,height,false);
-    aspect=width/height;camera.aspect=aspect;camera.fov=aspect<.9?85:aspect>2?67:76;camera.updateProjectionMatrix();
+    aspect=width/height;camera.aspect=aspect;baseFov=aspect<.9?85:aspect>2?67:76;camera.fov=baseFov;camera.updateProjectionMatrix();
   }
   resize();
   function render({room,player,time,moving=false}:{room:RenderRoom;player:CameraPlayer;time:number;moving?:boolean}){
@@ -787,6 +827,25 @@ export function createRenderer(canvas:HTMLCanvasElement){
     camera.lookAt(camera.position.x+Math.cos(player.yaw)*Math.cos(pitch),1.59+bob+Math.sin(pitch)-.025,camera.position.z+Math.sin(player.yaw)*Math.cos(pitch));
     if(!reducedMotion.matches&&moving)camera.rotateZ(Math.sin(time*.005)*.003);
     const gentle=reducedMotion.matches||!!player.reduceScares;
+    let pressureTarget=0;
+    if(!gentle){
+      const suspects=room.enemies??room.world?.enemies??(room.enemy?[room.enemy]:room.monster?[room.monster]:[]);
+      const minForward=Math.cos(Math.atan(Math.tan(baseFov*Math.PI/360)*aspect)*.94);
+      for(const enemy of suspects){
+        if(enemy.active===false||enemy.mode==='dormant')continue;
+        const dx=enemy.x-player.x,dz=enemy.z-player.z,distance=Math.hypot(dx,dz);if(distance<.01||distance>5.8)continue;
+        const forward=(dx*Math.cos(player.yaw)+dz*Math.sin(player.yaw))/distance;
+        if(forward<minForward||Math.abs(Math.atan2(.55,distance*WORLD_SCALE)-(player.pitch??0))>baseFov*Math.PI/360+.1||!clearSight(data.grid,player,enemy))continue;
+        const motion=enemy.motion??(enemy.mode==='hunt'?'chase':'stalk');
+        pressureTarget=Math.max(pressureTarget,Math.min(1,Math.pow(1-distance/5.8,1.2)*(motion==='rush'?1.15:motion==='windup'?1:motion==='chase'?.85:.35)));
+      }
+    }
+    pressure+=(pressureTarget-pressure)*(1-Math.exp(-dt*(pressureTarget>pressure?4:2.5)));
+    const targetFov=baseFov+(gentle?0:pressure*3.1);if(Math.abs(camera.fov-targetFov)>.01){camera.fov=targetFov;camera.updateProjectionMatrix();}
+    if(!gentle&&pressure>.01)camera.rotateZ(pressure*(Math.sin(time*.028)+Math.sin(time*.047)*.35)*.0013);
+    pressureVeil.visible=!gentle&&pressure>.015;pressureMaterial.opacity=pressure*.33;
+    const veilHeight=Math.tan(camera.fov*Math.PI/360)*.30*2;pressureVeil.scale.set(veilHeight*aspect,veilHeight,1);
+
     lightLevel+=(directorLight(room,time,gentle)-lightLevel)*(1-Math.exp(-dt*6));
     const calmTarget=!room.director||room.director.stage==='quiet'?1:room.director.stage==='recovery'?.65:0;
     calmLight+=(calmTarget-calmLight)*(1-Math.exp(-dt*2.5));
@@ -817,20 +876,37 @@ export function createRenderer(canvas:HTMLCanvasElement){
     const enemyPresent=new Set<string>();
     enemies.forEach((enemy,index)=>{
       if(enemy.active===false||enemy.mode==="dormant")return;const id=(enemy as Point & {id?:string}).id??`entity-${index}`;enemyPresent.add(id);
-      let monster=monsterMeshes.get(id);if(!monster){monster=createMonster(enemy);monsterMeshes.set(id,monster);}
+      let monster=monsterMeshes.get(id);if(!monster){monster=createMonster(enemy);monsterMeshes.set(id,monster);}monster.group.visible=true;
+      const oldX=monster.x,oldZ=monster.z;
       monster.x+=(enemy.x-monster.x)*easing;monster.z+=(enemy.z-monster.z)*easing;
-      monster.group.position.set(monster.x*WORLD_SCALE,gentle?0:Math.sin(time*.004+index)*.012,monster.z*WORLD_SCALE);
-      monster.group.rotation.y=Math.atan2(player.x-monster.x,player.z-monster.z);
-      if(!gentle)monster.group.rotation.z=Math.sin(time*.0017+index)*.028;
-      const hunt=enemy.mode==='hunt';
-      monster.group.traverse(part=>{
-        if(part.userData.head){part.rotation.z=-.23+(gentle?0:Math.sin(time*(hunt?.019:.0023))*(hunt?.045:.06));part.rotation.x=gentle?0:Math.sin(time*.003)*.08;}
-        if(part.userData.spine)part.rotation.x=hunt?.13:.025;
-        if(part.userData.creatureArm){const side=part.userData.creatureArm;part.rotation.x=gentle?0:Math.sin(time*(hunt?.009:.002)+side)*.22;part.rotation.z=side*(hunt?.17:.08);}
-        if(part.userData.creatureLeg)part.rotation.x=gentle?0:Math.sin(time*(hunt?.012:.005))*part.userData.creatureLeg*(hunt?.25:.07);
-      });
+      const travel=Math.hypot(monster.x-oldX,monster.z-oldZ)*WORLD_SCALE;monster.stride+=travel*5.5;
+      const targetYaw=enemy.yaw===undefined?(travel>.001?Math.atan2(monster.x-oldX,monster.z-oldZ):monster.yaw):Math.PI/2-enemy.yaw;
+      monster.yaw+=Math.atan2(Math.sin(targetYaw-monster.yaw),Math.cos(targetYaw-monster.yaw))*(1-Math.exp(-dt*10));
+      monster.group.position.set(monster.x*WORLD_SCALE,0,monster.z*WORLD_SCALE);monster.group.rotation.set(0,monster.yaw,0);
+      const motion=enemy.motion??(enemy.mode==='hunt'?'chase':'stalk'),windup=motion==='windup',rush=motion==='rush',chase=motion==='chase',recover=motion==='recover';
+      const charge=windup?Math.max(0,Math.min(1,1-((enemy.motionUntil??0)-(room.serverNow??Date.now()))/1200)):0;
+      const blend=1-Math.exp(-dt*(gentle?5:11)),stride=monster.stride;
+      const bucket=Math.floor(time/880),beat=(time%880)/880;
+      const twitch=gentle?0:seededNoise(bucket,index+17)>.56&&beat<.18?Math.sin(beat/.18*Math.PI):0;
+      const breath=gentle?0:Math.sin(time*(recover?.006:.0024));
+      const rig=monster.rig,lean=windup?.58+charge*.18:rush?.86:chase?.31:recover?.24:.055;
+      rig.spine.rotation.x+=(lean-rig.spine.rotation.x)*blend;
+      rig.spine.rotation.z+=((-.045+(gentle?0:twitch*.065+Math.sin(stride*.5)*.016))-rig.spine.rotation.z)*blend;
+      const height=1.28-(windup?.28:rush?.17:recover?.10:0)+(gentle?0:breath*.012+Math.sin(stride*2)*(chase?.018:.006));
+      rig.spine.position.y+=(height-rig.spine.position.y)*blend;rig.spine.scale.x=1+breath*(recover?.035:.012);
+      const targetHead=Math.atan2(player.x-monster.x,player.z-monster.z)-monster.yaw;
+      const headTurn=Math.max(-.98,Math.min(.98,Math.atan2(Math.sin(targetHead),Math.cos(targetHead))));
+      rig.head.rotation.y+=(headTurn-rig.head.rotation.y)*(1-Math.exp(-dt*6));
+      rig.head.rotation.x+=((windup?-.39:rush?-.53:chase?-.12:.06)-rig.head.rotation.x)*blend;
+      rig.head.rotation.z+=((-.34+(gentle?0:twitch*.15+breath*.025))-rig.head.rotation.z)*blend;
+      rig.jaw.position.y=-.11-(rush?.025:windup?.014:0)-Math.max(0,breath)*.008;rig.jaw.rotation.x=rush?.17:.04;
+      rig.arms.forEach((arm,i)=>{const side=i?1:-1;const swing=gentle?0:Math.sin(stride+side*1.2)*(chase?.32:.10);const reach=windup?.50+charge*.16:rush?-1.30+side*.16:recover?-.12:swing;
+        arm.rotation.x+=(reach-arm.rotation.x)*blend;arm.rotation.z+=(side*(windup?.30:rush?.22:.08)-arm.rotation.z)*blend;
+        arm.position.y=(i?.33:.40)+(gentle?0:(i?1:-1)*twitch*.065);});
+      rig.legs.forEach((leg,i)=>{const side=i?1:-1;const step=windup?side*.39:rush?Math.sin(stride+side*.5)*.63:gentle?0:Math.sin(stride)*side*(chase?.37:.15);
+        leg.rotation.x+=(step-leg.rotation.x)*blend;leg.rotation.z+=(side*(windup?.17:rush?.10:.025)-leg.rotation.z)*blend;});
     });
-    for(const[id,monster]of monsterMeshes)if(!enemyPresent.has(id)){actors.remove(monster.group);monsterMeshes.delete(id);}
+    for(const[id,monster]of monsterMeshes)if(!enemyPresent.has(id))monster.group.visible=false;
     data.generators.forEach((g,index)=>{
       const active=Boolean(g.active||g.powered||g.repaired);
       const model=generators.get(g.id??`generator-${index}`);if(!model)return;
